@@ -31,7 +31,7 @@ All skills inherit these rules; siblings: `../<skill-name>/SKILL.md`:
 
 Keep inventory/results in conversation/stdout, never files inside or outside repo. No saved logs/notes/reports/plans/state, redirect/tee, archive relocation or leftover logs-path footer. Preserve product files, application logs/config/docs and user data; requested changes remain allowed.
 
-Limit output. Delete exact owned overflow logs under cleanup safeguards; never sweep caches. Unavoidable data: inventoried owned TMPDIR scratch (unset/empty: platform fallback).
+Delete exact owned overflow logs under cleanup safeguards; never sweep caches. Unavoidable data: inventoried owned TMPDIR scratch (unset/empty: platform fallback).
 
 Proof-only screenshots/short recordings: inventoried owned scratch, no secrets/production data. Show in chat; attach to PR via host upload path or report 'shown in chat only'. `../kstack-finish/scripts/kstack-git`: `scratch-digest` at creation; `delete-scratch` + absence readback. Diagrams/statecharts: Mermaid in chat/PR, no file. Artifacts supplement verdicts, never replace observed end state.
 

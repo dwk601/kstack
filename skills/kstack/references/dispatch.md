@@ -2,7 +2,7 @@
 
 MODELS: absolute `../../kstack-setup/scripts/kstack-models`. Run `python3 "$MODELS" validate`; missing: kstack-setup. Run printed commands in assigned checkouts.
 
-All briefs start: role; read `<absolute path to kstack/SKILL.md>` shared rules first. Acceptance + checks are the whole bar. Stdout: workers `task | SHA | files | checks + results | assumptions`; others their skill's format.
+All briefs start: role; read `<absolute path to kstack/SKILL.md>` shared rules first. Stdout: workers `task | SHA | files | checks + results | assumptions`; others their skill's format.
 
 Herdr (`HERDR_ENV=1`):
 1. `herdr pane split --current --direction right --cwd <path> --no-focus`.
