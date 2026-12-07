@@ -6,11 +6,8 @@ disable-model-invocation: true
 
 # kstack-perf
 
-Shared rules: read `../kstack/SKILL.md` first.
+First: `../kstack/SKILL.md`.
 
-1. Set realistic workload/measurable target. Repeat a production-mode baseline; confirm correct output and actual work.
-2. Locate limiter via profiler/trace; exclude profiling overhead from timings. Measurement-only and verification lanes stop short of edits.
-3. Prefer skipping, reusing, reducing, deferring or batching work before parallelizing or speeding it up. Stop at target.
-4. Alternate base/head runs: identical build mode/data/machine load. Without a base feature, use an absolute head budget. Noise is inconclusive, not speedup.
+Set realistic workload/target; repeat production-mode baseline, verifying output and actual work. Profile/trace limiter outside timed runs. Measure/verify only: no edits. Otherwise skip/reuse/reduce/defer/batch before parallelizing or accelerating; stop at target.
 
-Report revisions, limiter evidence, before/after median/range, run count and delta. Explain the changed step's share of end-to-end time; gains cannot exceed it.
+Alternate base/head, same build/data/load; feature absent on base: absolute head budget. Noise ≠ speedup. Report SHAs, limiter proof, medians/ranges/count/delta and changed step’s share (end-to-end gain ceiling).

@@ -6,11 +6,10 @@ disable-model-invocation: true
 
 # kstack-debug
 
-Shared rules: read `../kstack/SKILL.md` first.
+First: `../kstack/SKILL.md`.
 
-1. Reproduce failing UI/CLI/API/job; name inaccessible surfaces. Diagnosis-only: no source edits, even instrumentation.
-2. Test rival hypotheses via logs/probes/bisect/debugger; find the first wrong decision. Two failed fixes: test the premise directly. Deep-dig deciding fact: propose a cheap always-on signal.
-3. Diagnosis-only: stop at cause. Else fix the producer; guards/retries/swallowed errors/clamped values/discarded state hide bugs unless states are legitimate. Cover same fault within scope; revert disproved experiments.
-4. Rerun original repro; focused regressions must fail before/pass after.
+Reproduce on failing UI/CLI/API/job; name inaccessible surfaces. Diagnosis only: no edits/instrumentation, stop at evidenced cause.
 
-Report symptom, cause evidence and before/after results.
+Probe competing causes to the first wrong decision (logs/bisect/debugger). Two failed fixes: test premise directly. Hard-won deciding fact: propose cheap always-on signal.
+
+If fixing, correct producer and matching in-scope faults; revert disproved experiments. No masking via guards/retries/swallowed errors/clamps/discards unless state is legitimate. Report symptom, cause evidence, original repro and focused regressions failing before/passing after.

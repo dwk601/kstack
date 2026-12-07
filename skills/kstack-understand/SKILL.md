@@ -6,8 +6,6 @@ disable-model-invocation: true
 
 # kstack-understand
 
-Shared rules: read `../kstack/SKILL.md` first.
+First: `../kstack/SKILL.md`.
 
-Read-only. Trace entrypoints/callers/data/state/side effects/config/tests. For why: blame/commits/PRs/linked discussions; cite authors' words; state missing history.
-
-At requested depth, give execution path, file:line evidence, gotchas, unresolved questions. Separate observations from inference; omit empty sections.
+Read-only: trace entrypoints/callers/data/state/effects/config/tests. Explain why via blame/commits/PR discussions; quote authors, flag missing history. At requested depth give path, file:line, gotchas, questions; distinguish fact/inference, omit empty sections.

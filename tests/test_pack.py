@@ -147,14 +147,19 @@ class SkillPackTests(unittest.TestCase):
                   "kstack-improve": 1370, "kstack-understand": 530,
                   "kstack-no-comments": 2350}
         self.assertEqual(set(limits), NAMES)
-        self.assertLessEqual(sum(sizes.values()), 23900)
+        self.assertLessEqual(sum(sizes.values()), 18600)
         for name, limit in limits.items():
             self.assertLessEqual(sizes[name], limit, name)
         # Count every Markdown reference too: moving prose cannot evade the pack budget.
         prompt_bytes = sum(len(path.read_bytes()) for path in (ROOT / "skills").rglob("*.md"))
-        self.assertLessEqual(prompt_bytes, 26900)
+        self.assertLessEqual(prompt_bytes, 22300)
         self.assertLessEqual(len((ROOT / "skills/kstack-finish/references/cleanup.md").read_bytes()), 1540)
         self.assertLessEqual(len((ROOT / "skills/kstack/references/dispatch.md").read_bytes()), 1180)
+
+    def test_helper_size_budget(self):
+        helpers = (ROOT / "skills").glob("*/scripts/**/*")
+        self.assertLessEqual(sum(p.stat().st_size for p in helpers if p.is_file()
+                                 and "__pycache__" not in p.parts), 36700)
 
     def test_stdlib_temporary_directory_leaves_no_owned_fixture_files(self):
         # Minimal fixture data only: demonstrate stdlib lifetime, not a shadow cleanup engine.

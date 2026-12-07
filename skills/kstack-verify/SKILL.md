@@ -6,13 +6,10 @@ disable-model-invocation: true
 
 # kstack-verify
 
-Shared rules: read `../kstack/SKILL.md` first.
+First: `../kstack/SKILL.md`.
 
-1. Pin revision/scenario/pass condition; use project `verify`, `.kstack/verify/` or real e2e/API/CLI recipes from scripts/docs/CI.
-2. Isolate checkout/instance/port/data/account; no production data. Launch; wait for the scenario's first step, not an open port. Doctor first: read-only ownership/health; block on failure.
-3. Drive real interactions (EVERY mapped feature by default); check responses/side effects against acceptance. Project `verify.affected_only=true` alone permits `paths` narrowing to affected features plus one smoke feature; unknowns need all. Proof: shared owned scratch rules.
-4. Compare matching base/head workloads; if absent on base, prove head's end state, not an invented baseline.
+Pin revision/scenario/pass condition; use project `verify`, `.kstack/verify/` or real e2e/API/CLI recipes from scripts/docs/CI. Isolate checkout/instance/port/data/account; no production data. Launch; ready means first step usable. Read-only doctor confirms ownership/health or BLOCKED.
 
-Return `base/head | PASS/FAIL/BLOCKED | commands | observations | cleanup` in stdout/chat. Unrunnable required behavior, wrong interaction method or inconclusive evidence: BLOCKED. N/A needs an inapplicability reason.
+Drive every mapped feature; compare responses/effects to acceptance. Only project `verify.affected_only=true` allows `paths` selection plus one smoke feature; unknowns run all. Match base/head workloads; absent on base: prove head end state. Shared scratch rules apply.
 
-Run project teardown; stop only your processes, with shared cleanup safeguards/readback. After standalone success offer missing recipes; no map: offer kstack-setup harness. Swarm lanes report without config edits.
+Return `base/head | PASS/FAIL/BLOCKED | commands | observations | cleanup`. Unrunnable required behavior, wrong driver or inconclusive proof: BLOCKED. Justify N/A. Run teardown; stop only own processes. Standalone success: offer missing recipes (no map: kstack-setup harness). Swarm never edits config.
