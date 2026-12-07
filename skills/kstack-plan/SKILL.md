@@ -12,4 +12,4 @@ State scope/exclusions. `planner` traces code/data/state/checks; unfamiliar code
 
 Each task: goal, owned files, dependencies, observable acceptance, check command. Couple related edits; parallelize disjoint files only. Include live scenarios/pass criteria, perf targets, non-agent proof; flag state machines/concurrency/retries/math with properties. One task suffices if coupled.
 
-Prototype decidable choices; recommend from evidence. Fresh `plan_critic` reviews once (`../kstack-review/SKILL.md`, plan); revise once. Resolve facts from code; ask only untestable preference/product questions. Plan in chat; close only own agents.
+Prototype decidable choices; recommend from evidence. Fresh `plan_critic` reviews (`../kstack-review/SKILL.md`, plan); revise/recheck until PASS or no new findings. Resolve facts from code; ask only untestable preference/product questions. Plan in chat; close only own agents.

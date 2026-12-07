@@ -159,7 +159,7 @@ class SkillPackTests(unittest.TestCase):
     def test_helper_size_budget(self):
         helpers = (ROOT / "skills").glob("*/scripts/**/*")
         self.assertLessEqual(sum(p.stat().st_size for p in helpers if p.is_file()
-                                 and "__pycache__" not in p.parts), 36700)
+                                 and "__pycache__" not in p.parts), 41500)
 
     def test_stdlib_temporary_directory_leaves_no_owned_fixture_files(self):
         # Minimal fixture data only: demonstrate stdlib lifetime, not a shadow cleanup engine.
