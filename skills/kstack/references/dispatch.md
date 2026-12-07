@@ -12,4 +12,4 @@ Herdr (`HERDR_ENV=1`):
 
 Require assignment stdout, not idle/submission. Inspect blockers/timeouts; retry collection, not blind resends/approvals. Missing results are verification gaps, never report files.
 
-Outside Herdr leave its sessions alone; run foreground agents sequentially: `python3 "$MODELS" cmd <role> --oneshot`, brief last; no hidden background agents.
+Outside Herdr or for kinds it rejects, leave its sessions alone; run foreground agents sequentially: `python3 "$MODELS" cmd <role> --oneshot`, brief last; no hidden background agents.

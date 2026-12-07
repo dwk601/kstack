@@ -2,12 +2,16 @@
 """Resolve kstack roles to agent commands. Stdlib only, Python 3.8+.
 
   kstack-models show
+  kstack-models harnesses
+  kstack-models models HARNESS
   kstack-models validate [--check]
   kstack-models cmd ROLE [--index N] [--herdr NAME --pane ID | --oneshot]
 
-Built-in CLIs: pi, codex, claude. Any other agent CLI uses `"cli": "custom"` with explicit
-`command` (interactive) and `oneshot` (non-interactive) argv templates; `{model}` and
-`{effort}` are substituted.
+A preset's `cli` names its harness: built-in pi, codex, claude, or any agent CLI defined under
+`harnesses` with `command` (interactive) and optional `oneshot` (non-interactive) argv templates,
+optional `models` (argv that lists model ids, first column), `efforts` and Herdr `kind`.
+`{model}` and `{effort}` are substituted. Legacy `"cli": "custom"` presets carry their own templates.
+Models are chosen and checked per harness: `models HARNESS` lists only that harness's catalog.
 """
 import argparse
 import json
@@ -21,10 +25,11 @@ from pathlib import Path
 
 ROLES = ("planner", "plan_critic", "workers", "reviewer", "verifiers", "fixer")
 LIST_ROLES = ("verifiers",)  # every other role takes exactly one preset name
-CLIS = ("pi", "codex", "claude", "custom")
+BUILTIN_CLIS = ("pi", "codex", "claude")
+TEMPLATE_KEYS = ("command", "oneshot", "models", "efforts", "kind")
 PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-PI_LIST_TIMEOUT = 30  # seconds; `pi --list-models` must not hang validate --check
+PI_LIST_TIMEOUT = 30  # seconds; a model listing must not hang validate --check
 FINISH_TARGETS = ("complete", "pr-green", "merged", "deployed")
 DEFAULT_WATCH_TIMEOUT_MINUTES = 30
 
@@ -72,8 +77,27 @@ def positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
+def harness_defs(cfg):
+    return section(cfg, "harnesses")
+
+
+def resolve(cfg, preset):
+    """A preset merged with its configured harness; built-in and legacy custom presets pass through."""
+    cli = preset.get("cli")
+    if cli in BUILTIN_CLIS or cli == "custom":
+        return preset
+    spec = {k: v for k, v in harness_defs(cfg).get(cli, {}).items() if k in TEMPLATE_KEYS}
+    spec.update(preset)
+    return dict(spec, cli="custom", harness=cli)
+
+
+def uses_effort(spec):
+    return any("{effort}" in x for key in ("command", "oneshot") for x in (spec.get(key) or []))
+
+
 def fill(template, preset):
-    return [x.replace("{model}", preset["model"]).replace("{effort}", preset["effort"]) for x in template]
+    effort = preset.get("effort") or ""
+    return [x.replace("{model}", preset["model"]).replace("{effort}", effort) for x in template]
 
 
 def argv(preset, oneshot=False):
@@ -98,19 +122,32 @@ def argv(preset, oneshot=False):
 
 def problems(cfg):
     out = []
-    for key in ("models", "roles", "execution", "finish"):
+    for key in ("harnesses", "models", "roles", "execution", "finish"):
         if key in cfg and not isinstance(cfg[key], dict):
             out.append("%s: must be an object" % key)
+    harnesses = harness_defs(cfg)
+    for name, h in harnesses.items():
+        out += harness_problems(name, h)
     models = section(cfg, "models")
+    clis = BUILTIN_CLIS + tuple(sorted(n for n in harnesses if n not in BUILTIN_CLIS + ("custom",)))
     for name, p in models.items():
         if not isinstance(p, dict):
             out.append("model %s: must be an object" % name)
             continue
-        if p.get("cli") not in CLIS:
-            out.append("model %s: cli must be one of %s" % (name, ", ".join(CLIS)))
-        for key in ("model", "effort"):
-            if not isinstance(p.get(key), str) or not p.get(key):
-                out.append("model %s: missing %s" % (name, key))
+        if p.get("cli") not in clis + ("custom",):
+            out.append("model %s: unknown harness '%s'; use one of %s or define it under harnesses"
+                       % (name, p.get("cli"), ", ".join(clis)))
+        spec = resolve(cfg, p)
+        if not isinstance(p.get("model"), str) or not p.get("model"):
+            out.append("model %s: missing model" % name)
+        effort = p.get("effort")
+        if effort is not None and not (isinstance(effort, str) and effort):
+            out.append("model %s: effort must be a non-empty string" % name)
+        elif effort is None and (p.get("cli") in BUILTIN_CLIS or uses_effort(spec)):
+            out.append("model %s: missing effort" % name)
+        efforts = spec.get("efforts")
+        if spec is not p and effort and isinstance(efforts, list) and efforts and effort not in efforts:
+            out.append("model %s: effort must be one of %s" % (name, ", ".join(map(str, efforts))))
         if p.get("cli") == "pi" and p.get("effort") and p.get("effort") not in PI_EFFORTS:
             out.append("model %s: effort must be one of %s" % (name, ", ".join(PI_EFFORTS)))
         if p.get("cli") == "claude" and p.get("effort") and p.get("effort") not in CLAUDE_EFFORTS:
@@ -119,16 +156,9 @@ def problems(cfg):
         if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
             out.append("model %s: args must be a list of strings" % name)
         if p.get("cli") == "custom":
-            for key, required in (("command", True), ("oneshot", False)):
-                value = p.get(key)
-                if value is None and not required:
-                    continue
-                if not isinstance(value, list) or not value or not all(isinstance(x, str) and x for x in value):
-                    out.append("model %s: %s must be a non-empty list of strings" % (name, key))
-            if "args" in p:
-                out.append("model %s: custom presets take no args; put them in command and oneshot" % name)
-            if "kind" in p and not isinstance(p["kind"], str):
-                out.append("model %s: kind must be a string" % name)
+            out += template_problems("model " + name, p, legacy=True)
+        elif spec is not p and "args" in p:
+            out.append("model %s: harness presets take no args; put them in the harness templates" % name)
     for role in ROLES:
         names = preset_names(cfg, role)
         if role not in LIST_ROLES and isinstance(section(cfg, "roles").get(role), list):
@@ -153,6 +183,60 @@ def problems(cfg):
         if key in finish and not isinstance(finish[key], bool):
             out.append("finish.%s: must be true or false" % key)
     return out
+
+
+def argv_list(value):
+    return isinstance(value, list) and value and all(isinstance(x, str) and x for x in value)
+
+
+def template_problems(label, spec, legacy=False):
+    out = []
+    for key, required in (("command", True), ("oneshot", False), ("models", False)):
+        value = spec.get(key)
+        if value is None and not required:
+            continue
+        if not argv_list(value):
+            out.append("%s: %s must be a non-empty list of strings" % (label, key))
+    if legacy and "args" in spec:
+        out.append("%s: custom presets take no args; put them in command and oneshot" % label)
+    if "kind" in spec and not isinstance(spec["kind"], str):
+        out.append("%s: kind must be a string" % label)
+    efforts = spec.get("efforts")
+    if efforts is not None and not (isinstance(efforts, list) and all(isinstance(x, str) and x for x in efforts)):
+        out.append("%s: efforts must be a list of strings" % label)
+    return out
+
+
+def harness_problems(name, h):
+    label = "harness " + name
+    if name in BUILTIN_CLIS + ("custom",):
+        return ["%s: built-in name; choose another harness name" % label]
+    if not isinstance(h, dict):
+        return ["%s: must be an object" % label]
+    unknown = sorted(set(h) - set(TEMPLATE_KEYS))
+    out = ["%s: unknown key %s" % (label, k) for k in unknown]
+    return out + template_problems(label, h)
+
+
+def listing(cmd, env=None):
+    """Model ids (first column) printed by `cmd`, or (None, reason) when the listing is unusable."""
+    shown = "`%s`" % " ".join(cmd)
+    if not shutil.which(cmd[0]):
+        return None, "%s not installed" % cmd[0]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=PI_LIST_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None, "%s timed out after %ss" % (shown, PI_LIST_TIMEOUT)
+    except OSError as e:
+        return None, "%s could not run (%s)" % (shown, e)
+    if res.returncode != 0:
+        detail = (res.stderr or "").strip().splitlines()
+        return None, "%s exited %d%s" % (shown, res.returncode, ": " + detail[-1] if detail else "")
+    ids = {line.split()[0] for line in res.stdout.splitlines() if line.split()}
+    ids -= {"model", "models", "id", "name", "provider"}  # header rows
+    if not ids:
+        return None, "%s listed no models" % shown
+    return ids, None
 
 
 def pi_catalog():
@@ -189,44 +273,77 @@ def codex_catalog():
         return None, "Codex model catalog unreadable (%s: %s)" % (type(e).__name__, e)
 
 
+def catalog(cfg, cli):
+    """(ids, efforts_by_model or None, reason) for one harness; ids None when unavailable."""
+    if cli == "pi":
+        ids, why = pi_catalog() if shutil.which("pi") else (None, "pi not installed")
+        return ids, None, why
+    if cli == "codex":
+        codex, why = codex_catalog()
+        return (set(codex) if codex is not None else None), codex, why
+    h = harness_defs(cfg).get(cli)
+    if isinstance(h, dict) and argv_list(h.get("models")):
+        ids, why = listing(h["models"])
+        return ids, None, why
+    return None, None, "no model catalog for %s" % cli
+
+
 def availability(cfg):
-    """Check presets against local catalogs. Catalog presence is not proof of access.
+    """Check presets against their harness's local catalog. Catalog presence is not proof of access.
 
     Returns (errors, notes): errors are presets missing from a working catalog; notes cover
     presets left unchecked because a catalog was unavailable. An unavailable catalog never
     marks a preset invalid.
     """
     out, notes = [], []
-    presets = (cfg.get("models") or {}).items()
-    clis = {p.get("cli") for _, p in presets}
-    pi_ids = codex = None
-    unchecked = sorted(c for c in clis if c in ("claude", "custom"))
+    presets = [(n, p) for n, p in (cfg.get("models") or {}).items() if isinstance(p, dict)]
+    clis = sorted({p.get("cli") for _, p in presets}, key=lambda c: (c not in BUILTIN_CLIS, c))
+    catalogs, unchecked = {}, []
+    for cli in clis:
+        ids, efforts, why = catalog(cfg, cli)
+        if ids is None and why.startswith("no model catalog for"):
+            unchecked.append(cli)
+        elif ids is None:
+            notes.append("%s; %s presets not checked" % (why, cli))
+        catalogs[cli] = (ids, efforts)
     if unchecked:
-        notes.append("no model catalog for %s; those presets not checked" % ", ".join(unchecked))
-    if "pi" in clis:
-        pi_ids, why = pi_catalog() if shutil.which("pi") else (None, "pi not installed")
-        if pi_ids is None:
-            notes.append("%s; pi presets not checked" % why)
-    if "codex" in clis:
-        codex, why = codex_catalog()
-        if codex is None:
-            notes.append("%s; codex presets not checked" % why)
+        notes.insert(0, "no model catalog for %s; those presets not checked" % ", ".join(unchecked))
     for name, p in presets:
-        if p.get("cli") == "pi" and pi_ids is not None:
-            if p["model"] not in pi_ids:
-                out.append("model %s: %s not in `pi --list-models`" % (name, p["model"]))
-        elif p.get("cli") == "codex" and codex is not None:
-            if p["model"] not in codex:
-                out.append("model %s: %s not in the Codex catalog" % (name, p["model"]))
-            elif codex[p["model"]] and p["effort"] not in codex[p["model"]]:
-                out.append("model %s: effort %s not supported by %s" % (name, p["effort"], p["model"]))
+        ids, efforts = catalogs[p.get("cli")]
+        if ids is None:
+            continue
+        source = {"pi": "`pi --list-models`", "codex": "the Codex catalog"}.get(
+            p["cli"], "the %s model listing" % p["cli"])
+        if p["model"] not in ids:
+            out.append("model %s: %s not in %s" % (name, p["model"], source))
+        elif efforts and efforts.get(p["model"]) and p.get("effort") not in efforts[p["model"]]:
+            out.append("model %s: effort %s not supported by %s" % (name, p.get("effort"), p["model"]))
     return out, notes
+
+
+def harness_rows(cfg):
+    rows = []
+    for cli in BUILTIN_CLIS:
+        efforts = {"pi": PI_EFFORTS, "claude": CLAUDE_EFFORTS}.get(cli, ("per model",))
+        source = {"pi": "pi --list-models", "codex": "model_catalog_json"}.get(cli, "CLI docs")
+        rows.append((cli, "built-in", cli, source, ",".join(efforts)))
+    for name, h in sorted(harness_defs(cfg).items()):
+        if not isinstance(h, dict) or name in BUILTIN_CLIS + ("custom",):
+            continue
+        command = h.get("command") or ["?"]
+        source = " ".join(h["models"]) if argv_list(h.get("models")) else "CLI docs"
+        efforts = ",".join(h.get("efforts") or []) or ("free-form" if uses_effort(h) else "none")
+        rows.append((name, "config", h.get("kind", command[0]), source, efforts))
+    return rows
 
 
 def main():
     ap = argparse.ArgumentParser(prog="kstack-models")
     sub = ap.add_subparsers(dest="action", required=True)
     sub.add_parser("show")
+    sub.add_parser("harnesses", help="list built-in and configured harnesses")
+    m = sub.add_parser("models", help="list one harness's model ids")
+    m.add_argument("harness")
     v = sub.add_parser("validate")
     v.add_argument("--check", action="store_true", help="also check local model catalogs")
     c = sub.add_parser("cmd")
@@ -246,14 +363,34 @@ def main():
             for n in preset_names(cfg, role):
                 p = models.get(n) if isinstance(n, str) else None
                 p = p if isinstance(p, dict) else {}
-                print("%-21s %-18s %-6s %s:%s" % (role, n, p.get("cli"), p.get("model"), p.get("effort")))
+                print("%-21s %-18s %-8s %s:%s" % (role, n, p.get("cli"), p.get("model"), p.get("effort")))
         print("execution: %s" % json.dumps(cfg.get("execution", {})))
         print("finish: %s" % json.dumps(effective_finish(cfg)))
+        return 0
+
+    if a.action == "harnesses":
+        print("%-12s %-8s %-9s %-10s %-28s %s" % ("harness", "source", "installed", "herdr-kind", "models", "efforts"))
+        for name, source, kind, models, efforts in harness_rows(cfg):
+            exe = name if source == "built-in" else (harness_defs(cfg)[name].get("command") or ["?"])[0]
+            print("%-12s %-8s %-9s %-10s %-28s %s" % (name, source, "yes" if shutil.which(exe) else "no",
+                                                       kind, models, efforts))
         return 0
 
     errs = problems(cfg)
     if errs:
         sys.exit("kstack: invalid config %s\n  %s" % (config_path(), "\n  ".join(errs)))
+
+    if a.action == "models":
+        names = [r[0] for r in harness_rows(cfg)]
+        if a.harness not in names:
+            sys.exit("kstack: unknown harness '%s'; known: %s" % (a.harness, ", ".join(names)))
+        ids, efforts, why = catalog(cfg, a.harness)
+        if ids is None:
+            sys.exit("kstack: %s; pick %s models from its CLI docs" % (why, a.harness))
+        for model in sorted(ids):
+            extra = sorted((efforts or {}).get(model) or [])
+            print(model + ("  efforts: " + ",".join(extra) if extra else ""))
+        return 0
 
     if a.action == "validate":
         bad, notes = availability(cfg) if a.check else ([], [])
@@ -265,7 +402,7 @@ def main():
         return 0
 
     names = preset_names(cfg, a.role)
-    preset = cfg["models"][names[a.index % len(names)]]
+    preset = resolve(cfg, cfg["models"][names[a.index % len(names)]])
     args = argv(preset, a.oneshot)
     if a.herdr:
         if not a.pane or a.oneshot:
