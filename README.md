@@ -1,12 +1,12 @@
 # kstack
 
-Explicit coding-agent skills for planning, reviewed implementation, verification and delivery. In [Herdr](https://herdr.dev), roles run in separate panes with chosen CLIs/models; elsewhere they run sequentially in the foreground. Missing agents leave verification gaps.
+Explicit coding-agent skills for planning, reviewed implementation, verification and delivery. Works in any harness that loads skills. Each role runs on the harness (agent CLI) and model you choose; in [Herdr](https://herdr.dev) roles run in separate panes, elsewhere sequentially in the foreground. Missing agents leave verification gaps.
 
 ## Install
 
 ```sh
-npx skills add dwk601/kstack
-npx skills add dwk601/kstack -g --skill '*' -a claude-code -a codex -a pi -y
+npx skills add dwk601/kstack -g --skill '*'            # pick your harnesses interactively
+npx skills add dwk601/kstack -g --skill '*' -a <agent> -y  # or name them: -a opencode -a gemini-cli ...
 npx skills update -g
 npx skills list -g
 ```
@@ -15,18 +15,21 @@ Install all 12 skills for sibling references. Requires Python 3; kstack-finish u
 
 ## Use
 
+Invoke skills by exact name with your harness's skill syntax: configure with `kstack-setup`, run `kstack <task>`, ship with `kstack-finish`. For example:
+
 | Agent | Configure | Task | Ship |
 |---|---|---|---|
 | Claude Code | `/kstack-setup` | `/kstack <task>` | `/kstack-finish` |
 | Codex | `$kstack-setup` | `$kstack <task>` | `$kstack-finish` |
 | Pi | `/skill:kstack-setup` | `/skill:kstack <task>` | `/skill:kstack-finish` |
+| Others | per harness docs | `kstack <task>` | `kstack-finish` |
 
-Other agents can use exact skill names. Frontmatter and `agents/openai.yaml` disable implicit invocation where supported.
+Frontmatter and `agents/openai.yaml` disable implicit invocation where supported.
 
 | Skill | Purpose |
 |---|---|
 | [kstack](skills/kstack/SKILL.md) | Routing and shared rules |
-| [kstack-setup](skills/kstack-setup/SKILL.md) | Role models, checks and delivery recipes |
+| [kstack-setup](skills/kstack-setup/SKILL.md) | Role harnesses/models, checks and delivery recipes |
 | [kstack-plan](skills/kstack-plan/SKILL.md) | Code-grounded plan and independent critic |
 | [kstack-execute](skills/kstack-execute/SKILL.md) | Reviewed implementation, integration and verification; no publishing |
 | [kstack-finish](skills/kstack-finish/SKILL.md) | PR → fix red → green → merge → deploy → cleanup → local sync/rebase |
@@ -42,9 +45,11 @@ Diagnosis/explanation are read-only. Changes use kstack-plan → kstack-execute;
 
 ## Configuration and safety
 
-See [kstack-setup](skills/kstack-setup/SKILL.md) and its [config example](skills/kstack-setup/references/config.example.json). Built-in CLIs: Pi, Codex, Claude Code; custom presets supply argv templates. Model choices and permissions remain user-owned. Map features with the [verification harness](skills/kstack-setup/references/verify-harness.md).
+See [kstack-setup](skills/kstack-setup/SKILL.md) and its [config example](skills/kstack-setup/references/config.example.json). Each role preset names a harness: built-in `pi`, `codex`, `claude`, or any agent CLI you add under `harnesses` with `command`/`oneshot` argv templates (`{model}`, `{effort}`), an optional `models` listing command, allowed `efforts` and a Herdr `kind`. Models are chosen from, and validated against, the selected harness's own catalog. Harness/model choices and permissions remain user-owned. Map features with the [verification harness](skills/kstack-setup/references/verify-harness.md).
 
 ```sh
+python3 skills/kstack-setup/scripts/kstack-models harnesses        # built-in + configured harnesses
+python3 skills/kstack-setup/scripts/kstack-models models opencode  # models of one harness
 python3 skills/kstack-setup/scripts/kstack-models show
 python3 skills/kstack-setup/scripts/kstack-models validate --check
 ```
@@ -71,8 +76,4 @@ Skills use direct steps, explicit scope/completion, real checks and shared rules
 python3 -B -m unittest discover -s tests -v
 ```
 
-Tests cover pack structure/links, size budgets, model commands and `kstack-git` behavior in temporary repositories with a file:// remote and fake `gh` API. They do not prove live GitHub merging/deployment, model quality, performance or end-to-end Herdr behavior.
-
-## Credits
-
-Adapted from [pstack](https://github.com/cursor/plugins/tree/2f87c854fe3e2fcda44ca86b46ede35aad3c46b7/pstack) by Lauren Tan (MIT). See `LICENSE`.
+Tests cover pack structure/links, size budgets, harness/model commands and `kstack-git` behavior in temporary repositories with a file:// remote and fake `gh` API. They do not prove live GitHub merging/deployment, model quality, performance or end-to-end Herdr behavior.

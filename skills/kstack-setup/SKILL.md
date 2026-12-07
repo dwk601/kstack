@@ -12,14 +12,15 @@ Shared rules: read `../kstack/SKILL.md` first.
 
 Config precedence: `$KSTACK_CONFIG`, `$XDG_CONFIG_HOME/kstack/config.json`, `~/.config/kstack/config.json`. See `references/config.example.json`.
 
-- `models`: named presets: `cli`, exact `model`, `effort`, optional `args`. Built-ins: pi/codex/claude; Claude efforts: low/medium/high/xhigh/max.
-- Custom: interactive `command`/noninteractive `oneshot` argv templates with `{model}`/`{effort}`, brief last. Flags in templates, not `args`; verify CLI --help. Optional `kind` overrides Herdr kind from command[0].
-- `roles`: planner, plan_critic, workers, reviewer, verifiers, fixer. One preset each; verifiers alone accepts a list, rotated across lanes, not a concurrency cap. CLIs may differ.
+- `harnesses`: any agent CLI: `command`/optional `oneshot` argv templates with `{model}`/`{effort}`, brief last; optional `models` argv listing ids first, `efforts`, Herdr `kind`. Verify flags via --help.
+- `models`: presets: `cli` (pi/codex/claude or harness), exact `model`, `effort` if harness uses it, optional built-in `args`.
+- `roles`: planner, plan_critic, workers, reviewer, verifiers, fixer. One preset each; verifiers alone accepts a list, rotated across lanes, not a concurrency cap. Harnesses may differ.
 - `execution.max_fails`/`finish.max_fix_rounds`: positive nonboolean integers. `allow_merge`/`allow_deploy`: JSON booleans, default false. kstack-finish defines target/timeout.
 
 1. `python3 scripts/kstack-models show`: user defaults, not project/request overrides. Missing config: example, permissions false.
-2. Pi: `pi --list-models`; Codex: `model_catalog_json` in `~/.codex/config.toml` (otherwise ask); Claude/custom: CLI/docs. Validate supported effort per model; keep model choices user-owned.
-3. Change requested settings only; preserve choices on refresh and flag only missing required settings. Show diff, write, run `python3 scripts/kstack-models validate --check`. Fix errors; warnings leave availability unverified, including Claude/custom models/flags. Changes affect new agents.
+2. `python3 scripts/kstack-models harnesses`; user picks harness per role (default: current). Unlisted: add to `harnesses`.
+3. Pick models only from that harness: `python3 scripts/kstack-models models <harness>`; else docs/ask. Validate supported effort per model; keep choices user-owned.
+4. Change requested settings only; preserve choices on refresh; flag only missing required settings. Show diff, write, run `python3 scripts/kstack-models validate --check`. Fix errors; warnings leave availability unverified. Changes affect new agents.
 
 ## Project config
 
@@ -33,4 +34,4 @@ Optional `.kstack/project.json`: `base`, `checks`, real app-driving `verify`, `f
 
 `finish.deploy_checks`: verification evidence fallback, not an apply recipe. Helper doesn't validate project recipes; kstack-finish preflight does before merge.
 
-pr-green/`complete` select targets; reinstalling never overrides targets or user-owned permissions. Reinstall local edits with `npx skills add ./kstack`.
+pr-green/`complete` select targets; reinstalling never overrides targets or user-owned permissions.

@@ -2,7 +2,7 @@
 
 MODELS: absolute `../../kstack-setup/scripts/kstack-models`. Run `python3 "$MODELS" validate`; missing: kstack-setup. Run printed commands in assigned checkouts.
 
-All briefs start: role; read `<absolute path to kstack/SKILL.md>` shared rules first. Acceptance + checks are the whole bar. Stdout: workers `task | SHA | files | checks + results | assumptions`; others their skill's format.
+All briefs start: role; read `<absolute path to kstack/SKILL.md>` shared rules first. Stdout: workers `task | SHA | files | checks + results | assumptions`; others their skill's format.
 
 Herdr (`HERDR_ENV=1`):
 1. `herdr pane split --current --direction right --cwd <path> --no-focus`.
@@ -12,4 +12,4 @@ Herdr (`HERDR_ENV=1`):
 
 Require assignment stdout, not idle/submission. Inspect blockers/timeouts; retry collection, not blind resends/approvals. Missing results are verification gaps, never report files.
 
-Outside Herdr leave its sessions alone; run foreground agents sequentially: `python3 "$MODELS" cmd <role> --oneshot`, brief last; no hidden background agents.
+Outside Herdr or for kinds it rejects, leave its sessions alone; run foreground agents sequentially: `python3 "$MODELS" cmd <role> --oneshot`, brief last; no hidden background agents.

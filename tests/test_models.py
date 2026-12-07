@@ -172,7 +172,8 @@ class ProblemsTest(unittest.TestCase):
 
     def test_existing_preset_checks_kept(self):
         errs = km.problems(cfg(models__builder={"cli": "bash", "model": "", "effort": "huge", "args": "x"}))
-        self.assertIn("model builder: cli must be one of pi, codex, claude, custom", errs)
+        self.assertIn("model builder: unknown harness 'bash'; use one of pi, codex, claude "
+                      "or define it under harnesses", errs)
         self.assertIn("model builder: missing model", errs)
         self.assertIn("model builder: args must be a list of strings", errs)
         errs = km.problems(cfg(models__critic__effort="huge"))
@@ -468,6 +469,125 @@ class ValidateCheckCliTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("model critic: prov/ghost-9 not in `pi --list-models`", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+
+
+OPENCODE = {"command": ["opencode", "-m", "{model}"], "oneshot": ["opencode", "run", "-m", "{model}"],
+            "models": ["opencode", "models"]}
+GEMINI = {"command": ["gemini", "-m", "{model}", "--thinking", "{effort}"],
+          "oneshot": ["gemini", "-m", "{model}", "--thinking", "{effort}", "-p"],
+          "efforts": ["low", "high"], "kind": "gemini"}
+
+
+def harness_cfg(**changes):
+    c = cfg(**changes)
+    c["harnesses"] = {"opencode": dict(OPENCODE), "gemini": dict(GEMINI)}
+    c["models"]["oc"] = {"cli": "opencode", "model": "anthropic/sonnet"}
+    c["models"]["gm"] = {"cli": "gemini", "model": "gemini-pro", "effort": "high"}
+    c["roles"]["reviewer"] = "oc"
+    c["roles"]["plan_critic"] = "gm"
+    return c
+
+
+class AnyHarnessTest(unittest.TestCase):
+    def test_configured_harnesses_validate(self):
+        self.assertEqual(km.problems(harness_cfg()), [])
+
+    def test_harness_presets_resolve_to_commands(self):
+        c = harness_cfg()
+        self.assertEqual(run_cli(c, "cmd", "reviewer").stdout.strip(), "opencode -m anthropic/sonnet")
+        self.assertEqual(run_cli(c, "cmd", "reviewer", "--oneshot").stdout.strip(),
+                         "opencode run -m anthropic/sonnet")
+        self.assertEqual(run_cli(c, "cmd", "plan_critic", "--oneshot").stdout.strip(),
+                         "gemini -m gemini-pro --thinking high -p")
+        r = run_cli(c, "cmd", "reviewer", "--herdr", "rev", "--pane", "p1")
+        self.assertEqual(r.stdout.strip(), "herdr agent start rev --kind opencode --pane p1 -- -m anthropic/sonnet")
+        r = run_cli(c, "cmd", "plan_critic", "--herdr", "c", "--pane", "p2")
+        self.assertEqual(r.stdout.strip(),
+                         "herdr agent start c --kind gemini --pane p2 -- -m gemini-pro --thinking high")
+
+    def test_preset_templates_override_harness(self):
+        c = harness_cfg()
+        c["models"]["oc"]["oneshot"] = ["opencode", "run", "--agent", "plan", "-m", "{model}"]
+        self.assertEqual(run_cli(c, "cmd", "reviewer", "--oneshot").stdout.strip(),
+                         "opencode run --agent plan -m anthropic/sonnet")
+
+    def test_effort_follows_harness(self):
+        c = harness_cfg()
+        c["models"]["gm"]["effort"] = "max"
+        errs = km.problems(c)
+        self.assertIn("model gm: effort must be one of low, high", errs)
+        c = harness_cfg()
+        del c["models"]["gm"]["effort"]
+        self.assertIn("model gm: missing effort", km.problems(c))
+        self.assertIn("model critic: missing effort", km.problems(cfg(models__critic__effort=DELETE)))
+        self.assertEqual(km.problems(harness_cfg()), [], "opencode needs no effort")
+
+    def test_unknown_harness_and_bad_definitions(self):
+        errs = km.problems(cfg(models__critic={"cli": "nope", "model": "m"}))
+        self.assertIn("model critic: unknown harness 'nope'; use one of pi, codex, claude "
+                      "or define it under harnesses", errs)
+        c = harness_cfg()
+        c["harnesses"]["pi"] = dict(OPENCODE)
+        c["harnesses"]["broken"] = {"command": [], "oneshot": "x", "models": [""], "efforts": "high",
+                                    "kind": 3, "flags": []}
+        c["harnesses"]["notobj"] = ["opencode"]
+        c["models"]["oc"]["args"] = ["--x"]
+        errs = km.problems(c)
+        for msg in ("harness pi: built-in name; choose another harness name",
+                    "harness broken: unknown key flags",
+                    "harness broken: command must be a non-empty list of strings",
+                    "harness broken: oneshot must be a non-empty list of strings",
+                    "harness broken: models must be a non-empty list of strings",
+                    "harness broken: efforts must be a list of strings",
+                    "harness broken: kind must be a string",
+                    "harness notobj: must be an object",
+                    "model oc: harness presets take no args; put them in the harness templates"):
+            self.assertIn(msg, errs)
+        self.assertIn("harnesses: must be an object", km.problems(cfg(harnesses=[])))
+
+    def test_harness_model_listing_checks_presets(self):
+        listing = subprocess.CompletedProcess(["opencode", "models"], 0, "anthropic/sonnet\nopenai/gpt\n", "")
+        c = harness_cfg()
+        for name in ("deep", "critic", "builder", "builder2", "checker", "gm"):
+            del c["models"][name]
+        with mock.patch.object(km.shutil, "which", return_value="/fake/opencode"), \
+                mock.patch.object(km.subprocess, "run", return_value=listing):
+            self.assertEqual(km.availability(c), ([], []))
+            c["models"]["oc"]["model"] = "ghost/x"
+            bad, _ = km.availability(c)
+        self.assertEqual(bad, ["model oc: ghost/x not in the opencode model listing"])
+
+    def test_harness_listing_unavailable_is_a_note(self):
+        c = harness_cfg()
+        with mock.patch.object(km.shutil, "which", return_value=None):
+            bad, notes = km.availability(c)
+        self.assertEqual(bad, [])
+        self.assertIn("no model catalog for gemini; those presets not checked", notes)
+        self.assertIn("opencode not installed; opencode presets not checked", notes)
+
+    def test_harnesses_and_models_commands(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "opencode"
+            exe.write_text("#!/bin/sh\nprintf 'anthropic/sonnet\\nopenai/gpt\\n'\n")
+            exe.chmod(0o755)
+            env = {"PATH": "%s%s%s" % (d, os.pathsep, os.environ.get("PATH", ""))}
+            r = run_cli(harness_cfg(), "harnesses", env_extra=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            names = [line.split()[0] for line in r.stdout.splitlines()[1:]]
+            self.assertEqual(names, ["pi", "codex", "claude", "gemini", "opencode"])
+            self.assertRegex(r.stdout, r"opencode\s+config\s+yes\s+opencode\s+opencode models\s+none")
+            r = run_cli(harness_cfg(), "models", "opencode", env_extra=env)
+            self.assertEqual(r.stdout.split(), ["anthropic/sonnet", "openai/gpt"])
+        r = run_cli(harness_cfg(), "models", "gemini")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no model catalog for gemini; pick gemini models from its CLI docs", r.stderr)
+        r = run_cli(harness_cfg(), "models", "nope")
+        self.assertIn("unknown harness 'nope'", r.stderr)
+
+    def test_example_harness_is_valid(self):
+        example = json.loads((SCRIPT.parent.parent / "references" / "config.example.json").read_text())
+        self.assertTrue(example.get("harnesses"))
+        self.assertEqual(km.problems(example), [])
 
 
 if __name__ == "__main__":
