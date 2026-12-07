@@ -6,17 +6,14 @@ disable-model-invocation: true
 
 # kstack-no-comments
 
-Shared rules: read `../kstack/SKILL.md` first; `../kstack/references/dispatch.md` before starting the agent.
+First: `../kstack/SKILL.md`.
 
-Scope: caller's files/diff; otherwise the diff against base (default `main`) including the working tree.
+Scope: supplied files/diff, else base (default `main`) through working tree.
 
-1. **Hunt.** Fresh configured reviewer, read-only, never the author. Brief: scope plus the lists below. Every other comment is a kill; doubt is a kill. Return `file:line | KILL/KEEP/MUST KILL | symbol | reason`.
-   - Keep: legal/license headers; public API doc comments defining a contract; issue/RFC links for constraints code cannot express; formatter ignores; lint suppressions of faulty/pedantic/style-only rules; non-obvious behavior forced by an external dependency/platform/vendor/protocol we cannot reshape, proven true today on a live path.
-   - `MUST KILL`, naming the exact symbol to rename/extract/type/restructure: surprises in our own code; suppressions of correctness/safety rules; `IMPORTANT`/`do not remove`/`fine for now`/long justifications without a proven keep.
-2. **Judge.** Check the report against code. Reject out-of-scope flags, kills of keep-list comments and `MUST KILL` reasons the code refutes. Thin keeps/kills: trace the symbol's callers and history first. Ambiguous kills stay killed; refuted/ambiguous keeps die. Rejected report: rerun once naming the failure; second rejection is BLOCKED.
-3. **Delete** accepted kills: comments only, never reworded into shorter excuses.
-4. **Fix** each `MUST KILL` at root cause in scope: delete the dead path, drop the parameter, use the real API, rename. Remove every named workaround; no symptom guards. Needs design or leaves scope: land the smallest in-scope fix, report the rest for kstack-plan.
-5. **Constraints** on our own code (`do not remove`, `do not change wording`, `talk to X before changing`): offer the cheapest in-scope type/runtime check/test/lint and wait for approval; unattended runs need caller pre-approval. Approved: encode, then delete. Otherwise delete and report the constraint unenforced as a kstack-improve candidate.
-6. Run project checks.
-
-Report deletion count, keeps with proof, reruns, fixes, encoding offers/encodings, unenforced constraints and open work.
+1. Read `../kstack/references/dispatch.md`. Fresh configured read-only nonauthor reviews scope against these lists: `file:line | KILL/KEEP/MUST KILL | symbol | reason`.
+   - KEEP only legal headers, public API contracts, issue/RFC constraints code cannot express, formatter ignores, faulty/pedantic/style-only lint suppressions, or proven live nonobvious external constraints we cannot change.
+   - MUST KILL surprises in our code, correctness/safety suppressions, or warnings/long excuses without keep proof (e.g. IMPORTANT, do not remove, fine for now). Name symbol to rename/extract/type/restructure. KILL all else; doubt kills.
+2. Check against code. Reject out-of-scope flags, kills on keep list, refuted MUST KILL reasons. Trace callers/history for weak claims. Ambiguous kills stand; ambiguous/refuted keeps die. Rejected report: retry once naming failure; second rejection BLOCKED.
+3. Delete kills, never reword. For MUST KILL remove named workaround at root (dead path/parameter, real API, rename); no symptom guards. Design/out-of-scope remainder: smallest in-scope fix, refer rest to kstack-plan.
+4. Own-code constraints (removal/wording/contact): offer cheapest in-scope type/runtime check/test/lint; await approval (unattended: caller preapproval). If approved encode then delete; otherwise delete and report unenforced to kstack-improve.
+5. Run project checks. Report deletes, proven keeps, reruns, fixes, offers/encodings, unenforced constraints and open work.

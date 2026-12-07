@@ -6,10 +6,10 @@ disable-model-invocation: true
 
 # kstack-plan
 
-Shared rules: read `../kstack/SKILL.md` first.
+First: `../kstack/SKILL.md`.
 
-1. State request/exclusions. Configured `planner` traces affected code/data/state and available checks; use `../kstack-understand/SKILL.md` where unfamiliar.
-2. Tasks: goal/owned files/dependencies/observable acceptance/check command. Keep coupled work together; disjoint parallel ownership. Include live scenarios/pass conditions and performance targets; one task is fine. Flag state machines/concurrency/retries/math, each with a property to check. Name non-agent proof.
-3. Prototype choices experiments can settle; recommend from observations. Fresh `plan_critic` checks once via `../kstack-review/SKILL.md` plan mode; planner revises once. Resolve facts with code; ask users only product/preference choices no experiment settles.
+State scope/exclusions. `planner` traces code/data/state/checks; unfamiliar code: `../kstack-understand/SKILL.md`. Matching coordinator may plan, never self-criticize.
 
-Return chat plan; close only agents opened here. Coordinator may plan when its model matches `planner`, never be its own critic.
+Each task: goal, owned files, dependencies, observable acceptance, check command. Couple related edits; parallelize disjoint files only. Include live scenarios/pass criteria, perf targets, non-agent proof; flag state machines/concurrency/retries/math with properties. One task suffices if coupled.
+
+Prototype decidable choices; recommend from evidence. Fresh `plan_critic` reviews once (`../kstack-review/SKILL.md`, plan); revise once. Resolve facts from code; ask only untestable preference/product questions. Plan in chat; close only own agents.

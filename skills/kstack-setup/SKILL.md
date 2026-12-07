@@ -6,31 +6,15 @@ disable-model-invocation: true
 
 # kstack-setup
 
-Shared rules: read `../kstack/SKILL.md` first.
+First: `../kstack/SKILL.md`.
 
-## User config
+User config: `$KSTACK_CONFIG` > `$XDG_CONFIG_HOME/kstack/config.json` > `~/.config/kstack/config.json`. See `references/config.example.json`.
 
-Config precedence: `$KSTACK_CONFIG`, `$XDG_CONFIG_HOME/kstack/config.json`, `~/.config/kstack/config.json`. See `references/config.example.json`.
+1. `python3 scripts/kstack-models show` shows user defaults only. If missing start from example, permissions false.
+2. `models`: name → `cli`, exact `model`, `effort`, optional `args`. Discover via `pi --list-models`, Codex `model_catalog_json` in `~/.codex/config.toml` (else ask), Claude/custom CLI/docs. Verify model supports effort (Claude low/medium/high/xhigh/max). Custom: interactive `command`/noninteractive `oneshot` argv with `{model}`/`{effort}`, brief last. Flags in templates not `args`; check --help. `kind` overrides Herdr kind (default command[0]).
+3. `roles`: planner/plan_critic/workers/reviewer/verifiers/fixer, one preset each; verifiers alone may rotate list by lane, not concurrency cap. CLIs may differ. Positive nonboolean integers: `execution.max_fails`, `finish.max_fix_rounds`. `allow_merge`/`allow_deploy`: booleans default false. Target/timeout: kstack-finish.
+4. User owns choices: change only requested settings; on refresh flag missing requirements only. Show diff, write, `python3 scripts/kstack-models validate --check`. Fix errors; warnings leave availability unverified (incl. Claude/custom models/flags). Applies to new agents.
 
-- `models`: named presets: `cli`, exact `model`, `effort`, optional `args`. Built-ins: pi/codex/claude; Claude efforts: low/medium/high/xhigh/max.
-- Custom: interactive `command`/noninteractive `oneshot` argv templates with `{model}`/`{effort}`, brief last. Flags in templates, not `args`; verify CLI --help. Optional `kind` overrides Herdr kind from command[0].
-- `roles`: planner, plan_critic, workers, reviewer, verifiers, fixer. One preset each; verifiers alone accepts a list, rotated across lanes, not a concurrency cap. CLIs may differ.
-- `execution.max_fails`/`finish.max_fix_rounds`: positive nonboolean integers. `allow_merge`/`allow_deploy`: JSON booleans, default false. kstack-finish defines target/timeout.
+Optional `.kstack/project.json`: `base`, `checks`, app-driving `verify` (`references/verify-harness.md`), `finish` overrides. Derive `finish.deployments` from scripts/CI/docs: `name`, `paths` incl. shared/schema/config effects, `depends_on`, `environment`, `mode` (auto/manual), `apply` (manual command or merge trigger), `verify` (delivered revision/environment proof). `finish.deploy_checks` fallback verifies only. Finish preflight, not helper, validates recipes before merge.
 
-1. `python3 scripts/kstack-models show`: user defaults, not project/request overrides. Missing config: example, permissions false.
-2. Pi: `pi --list-models`; Codex: `model_catalog_json` in `~/.codex/config.toml` (otherwise ask); Claude/custom: CLI/docs. Validate supported effort per model; keep model choices user-owned.
-3. Change requested settings only; preserve choices on refresh and flag only missing required settings. Show diff, write, run `python3 scripts/kstack-models validate --check`. Fix errors; warnings leave availability unverified, including Claude/custom models/flags. Changes affect new agents.
-
-## Project config
-
-Optional `.kstack/project.json`: `base`, `checks`, real app-driving `verify`, `finish` overrides. See `references/verify-harness.md`.
-
-`finish.deployments` uses real scripts/CI/docs, not guesses:
-- `name`, `paths`: component/affected paths, including shared/schema/config effects.
-- `depends_on`, `environment`: prerequisites/destination.
-- `mode`: `auto`/`manual`; `apply`: manual command or identified merge-triggered recipe.
-- `verify`: delivered revision/environment evidence.
-
-`finish.deploy_checks`: verification evidence fallback, not an apply recipe. Helper doesn't validate project recipes; kstack-finish preflight does before merge.
-
-pr-green/`complete` select targets; reinstalling never overrides targets or user-owned permissions. Reinstall local edits with `npx skills add ./kstack`.
+Reinstall local edits: `npx skills add ./kstack`; never override targets or user permissions.

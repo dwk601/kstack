@@ -1,11 +1,7 @@
 # Verification harness
 
-Interview repo, not user: surface, run, drive (existing harnesses first), observe, isolate.
+Discover surface/run/drive/observe/isolation from repo, prefer existing harnesses. `.kstack/project.json` `verify`: `launch`, `ready` (usable), `doctor` (read-only ownership/health), `teardown` (own processes only).
 
-`.kstack/project.json` `verify`: `launch`, `ready` (usable, not open port), `doctor` (read-only: ours/worth driving?), `teardown` (kill only what you started).
+`.kstack/verify/`: driver recipe + `features/` file per user-facing feature: subfeatures, user entrypoints, commands/stable selectors, observed end state, gotchas, optional `paths`. Missing prerequisites: BLOCKED, note in gotchas; never weaken journey.
 
-`.kstack/verify/`: driver recipe; `features/`, one file per user-facing feature: sub-features, user-POV entry points, real commands/stable selectors, observable end-state proof, gotchas; optional `paths`.
-
-Never weaken journeys to pass; missing preconditions: BLOCKED, noted in gotchas.
-
-Prove before handover: launch → ready → doctor → drive one mapped feature → teardown; teardown on all failures.
+Prove launch → ready → doctor → one mapped journey → teardown; tear down on failure too.

@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Stateless, fail-closed Git mechanics. Ownership and quiescence are caller proofs.
-
-No journals or proof files are written. Only explicitly requested Git mutations,
-configuration removal, and scratch deletion are performed.
-"""
+"""Stateless, fail-closed Git mechanics; callers prove ownership and quiescence. Writes no files."""
 import argparse
 import contextlib
 import errno
@@ -42,25 +38,31 @@ def git(*args, cwd=None, check=True):
     return result
 
 
+def git_or_retain(reason, *args):
+    result = git(*args, check=False)
+    if result.returncode:
+        raise Retained(reason + ": " + result.stderr.strip())
+
+
+def digest(data):
+    return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+
+
 def oid(value):
     if not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", value):
         raise Failure("invalid SHA")
     return value.lower()
 
 
+def checked(value, ref, what):
+    git("check-ref-format", ref)
+    if value.startswith("-"):
+        raise Failure("invalid " + what)
+    return value
+
+
 def branch(value):
-    git("check-ref-format", "refs/heads/" + value)
-    if value.startswith("-"):
-        raise Failure("invalid branch")
-    return value
-
-
-def remote_name(value):
-    # A configured remote name, not an arbitrary URL or option.
-    git("check-ref-format", "refs/remotes/" + value + "/probe")
-    if value.startswith("-"):
-        raise Failure("invalid remote")
-    return value
+    return checked(value, "refs/heads/" + value, "branch")
 
 
 def ref_tip(ref):
@@ -84,7 +86,7 @@ def ancestor(tip, base):
 
 
 def fetch(remote, base):
-    remote_name(remote)
+    checked(remote, f"refs/remotes/{remote}/probe", "remote")
     branch(base)
     ref = "refs/remotes/" + remote + "/" + base
     git("fetch", "--no-tags", remote, "+refs/heads/" + base + ":" + ref)
@@ -130,13 +132,9 @@ def idle(path):
     if not Path(path).is_dir() or Path(path).is_symlink():
         raise Retained("uninspectable worktree " + str(path))
     for marker in MARKERS:
-        resolved = Path(git("rev-parse", "--git-path", marker, cwd=path).stdout.strip())
-        resolved = Path(path) / resolved
-        try:
-            resolved.lstat()
-        except FileNotFoundError:
-            continue
-        raise Retained("operation marker " + str(resolved))
+        resolved = Path(path) / git("rev-parse", "--git-path", marker, cwd=path).stdout.strip()
+        if path_exists(resolved):
+            raise Retained("operation marker " + str(resolved))
 
 
 def clean(path=None):
@@ -152,8 +150,7 @@ def delete_remote_branch(args):
     ref = "refs/heads/" + args.branch
 
     def read():
-        lines = git("ls-remote", "--heads", args.remote, ref).stdout.splitlines()
-        pairs = [line.split() for line in lines]
+        pairs = [line.split() for line in git("ls-remote", "--heads", args.remote, ref).stdout.splitlines()]
         if any(len(p) != 2 or p[1] != ref for p in pairs) or len(pairs) > 1:
             raise Failure("ambiguous remote ref")
         return oid(pairs[0][0]) if pairs else None
@@ -163,7 +160,7 @@ def delete_remote_branch(args):
         return "absent", "remote-ref"
     if tip != expected:
         raise Retained("remote tip changed")
-    # Even a failed push is followed by a successful absence proof, never a retry.
+    # A failed push still counts if absence is proven; never retry.
     git("push", "--force-with-lease=" + ref + ":" + expected,
         args.remote, ":" + ref, check=False)
     if read() is not None:
@@ -215,9 +212,7 @@ def config_snapshot(name):
             origin = "file:" + str(canonical(top / origin[5:]))
         if entry.partition("\n")[0].rpartition(".")[0] == "branch." + name:
             entries.append((scope, origin, entry))
-    payload = json.dumps(["branch-config-v1", entries], ensure_ascii=True,
-                         separators=(",", ":")).encode()
-    return hashlib.sha256(payload).hexdigest(), entries
+    return digest(["branch-config-v1", entries]), entries
 
 
 def snapshot_branch_config(args):
@@ -266,9 +261,7 @@ def delete_local_branch(args):
         if entry.get("branch") == ref:
             raise Retained("branch associated with worktree")
         idle(entry["worktree"])
-    result = git("update-ref", "-d", ref, expected, check=False)
-    if result.returncode:
-        raise Retained("CAS rejected; config untouched: " + result.stderr.strip())
+    git_or_retain("CAS rejected; config untouched", "update-ref", "-d", ref, expected)
     if ref_tip(ref) is not None:
         raise Retained("local ref remains; config untouched")
     digest, entries = config_snapshot(args.branch)
@@ -276,10 +269,10 @@ def delete_local_branch(args):
         return "done", "local-ref deleted; config absent"
     if digest != args.config_digest:
         raise Retained("local-ref deleted; config digest missing/changed")
-    owners = list(dict.fromkeys((scope, origin) for scope, origin, _ in entries))
-    if len(owners) != 1 or owners[0][0] != "local":
+    owner = entries[0][:2]
+    if owner[0] != "local" or any(entry[:2] != owner for entry in entries):
         raise Retained("local-ref deleted; config not in one local file")
-    origin = owners[0][1]
+    _, origin = owner
     if not origin.startswith("file:"):
         raise Retained("local-ref deleted; config origin is not a file")
     config = canonical(git("rev-parse", "--git-path", "config").stdout.rstrip("\n"))
@@ -293,16 +286,14 @@ def delete_local_branch(args):
 
 def user_allows_merge():
     path = os.environ.get("KSTACK_CONFIG")
-    if path:
-        path = Path(path).expanduser()
-    else:
-        path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "kstack/config.json"
+    path = Path(path).expanduser() if path else Path(
+        os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "kstack/config.json"
     try:
         value = json.loads(path.read_text())
     except FileNotFoundError:
         return False
-    return (isinstance(value, dict) and isinstance(value.get("finish"), dict)
-            and value["finish"].get("allow_merge") is True)
+    finish = value.get("finish") if isinstance(value, dict) else None
+    return isinstance(finish, dict) and finish.get("allow_merge") is True
 
 
 def merge_pr(args):
@@ -350,20 +341,19 @@ def merge_pr(args):
     return "done", merge
 
 
-def scratch_entry(path):
-    raw = Path(path)
-    if ".." in raw.parts:
+def no_escape(path):
+    if ".." in Path(path).parts:
         raise Retained("ancestor escape in scratch path")
-    # External aliases (notably macOS /var -> /private/var) are canonicalized.
-    # Preserve the leaf so a scratch symlink is inspected, never followed.
-    return entry_path(raw)
+    return Path(path)
+
+
+def scratch_entry(path):
+    # Canonicalize ancestor aliases (macOS /var); inspect, never follow, the leaf.
+    return entry_path(no_escape(path))
 
 
 def scratch_relative(path, root):
-    raw = Path(path)
-    if ".." in raw.parts:
-        raise Retained("ancestor escape in scratch path")
-    absolute = Path(os.path.abspath(raw))
+    absolute = Path(os.path.abspath(no_escape(path)))
     prefix = Path(absolute.anchor)
     for index, component in enumerate(absolute.parts[1:], 1):
         prefix /= component
@@ -396,16 +386,29 @@ def open_relative(parent, parts):
         raise
 
 
-def open_directory(path):
-    fd = os.open(path.anchor, directory_flags())
+@contextlib.contextmanager
+def closing_fd(fd):
     try:
-        return open_relative(fd, path.parts[1:])
+        yield fd
     finally:
         os.close(fd)
 
 
+def open_directory(path):
+    with closing_fd(os.open(path.anchor, directory_flags())) as fd:
+        return open_relative(fd, path.parts[1:])
+
+
 def identity(info):
     return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)
+
+
+@contextlib.contextmanager
+def checked_directory(parent, name, expected, reason):
+    with closing_fd(open_relative(parent, (name,))) as fd:
+        if identity(os.fstat(fd)) != expected:
+            raise Retained(reason)
+        yield fd
 
 
 def file_hash(parent, name, expected):
@@ -427,28 +430,21 @@ def scratch_snapshot(path, parent_fd=None):
         identities[relative] = identity(info)
         if stat.S_ISDIR(info.st_mode):
             records.append((relative, "directory"))
-            fd = open_relative(parent, (name,))
-            try:
-                if identity(os.fstat(fd)) != identities[relative]:
-                    raise Retained("scratch changed during inspection")
+            with checked_directory(parent, name, identities[relative], "scratch changed during inspection") as fd:
                 for child in sorted(os.listdir(fd)):
                     visit(fd, child, str(Path(relative) / child))
-            finally:
-                os.close(fd)
         elif stat.S_ISREG(info.st_mode):
             records.append((relative, "file", file_hash(parent, name, identities[relative])))
         else:
             raise Retained("symlink or special scratch entry " + relative)
 
-    with contextlib.ExitStack() as stack:
-        if parent_fd is None:
-            path = scratch_entry(path)
-            parent_fd = open_directory(path.parent)
-            stack.callback(os.close, parent_fd)
+    if parent_fd is None:
+        path = scratch_entry(path)
+        with closing_fd(open_directory(path.parent)) as fd:
+            visit(fd, path.name, ".")
+    else:
         visit(parent_fd, path.name, ".")
-    digest = hashlib.sha256(json.dumps(records, ensure_ascii=True,
-                                       separators=(",", ":")).encode()).hexdigest()
-    return digest, records, identities
+    return digest(records), records, identities
 
 
 def scratch_digest(args):
@@ -462,8 +458,7 @@ def require_untracked(path):
     result = git("rev-parse", "--show-toplevel", cwd=path.parent, check=False)
     if result.returncode:
         outside = "fatal: not a git repository (or any of the parent directories): .git"
-        # Corrupt HEAD/gitdir, discovery ceilings and routing errors are not
-        # evidence that an entry is outside Git.
+        # Corrupt HEAD/gitdir, ceilings and routing errors don't prove outside-Git.
         boundaries = (path.parent, *path.parent.parents)
         if (result.returncode == 128 and result.stderr.strip() == outside
                 and not any(path_exists(parent / ".git") for parent in boundaries)
@@ -481,8 +476,7 @@ def require_untracked(path):
 
 
 def unlink_snapshot(parent, name, records, identities):
-    # Post-order deletion of ONLY inventoried entries. Scoped no-follow fds
-    # pin ancestors against swaps and use O(depth), not O(directory count), fds.
+    # Post-order delete only inventoried entries; scoped no-follow fds pin ancestors, O(depth) fds.
     entries = {record[0]: record for record in records}
     children = {}
     for relative in entries:
@@ -498,14 +492,9 @@ def unlink_snapshot(parent, name, records, identities):
         unchanged(fd, leaf, relative)
         record = entries[relative]
         if record[1] == "directory":
-            child = open_relative(fd, (leaf,))
-            try:
-                if identity(os.fstat(child)) != identities[relative]:
-                    raise Retained("scratch directory changed before unlink")
+            with checked_directory(fd, leaf, identities[relative], "scratch directory changed before unlink") as child:
                 for item in children.get(relative, ()):
                     remove(child, Path(item).name, item)
-            finally:
-                os.close(child)
             unchanged(fd, leaf, relative)
             os.rmdir(leaf, dir_fd=fd)
         else:
@@ -518,12 +507,9 @@ def unlink_snapshot(parent, name, records, identities):
 
 def delete_scratch(args):
     root = scratch_entry(args.root)
-    try:
-        root_info = root.lstat()
-    except FileNotFoundError:
-        root_info = None
-    if root_info is not None and stat.S_ISLNK(root_info.st_mode):
-        raise Retained("symlink owned root")
+    with contextlib.suppress(FileNotFoundError):
+        if stat.S_ISLNK(root.lstat().st_mode):
+            raise Retained("symlink owned root")
     relative = scratch_relative(args.path, root)
     path = root / relative
     with contextlib.ExitStack() as stack:
@@ -532,9 +518,6 @@ def delete_scratch(args):
             stack.callback(os.close, owned_fd)
             parent = open_relative(owned_fd, relative.parts[:-1])
             stack.callback(os.close, parent)
-        except FileNotFoundError:
-            return "absent", "scratch-path"
-        try:
             os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             return "absent", "scratch-path"
@@ -589,20 +572,13 @@ def sync_local(args):
         if old is None or not ancestor(old, base_ref):
             raise Retained("local base missing/divergent")
         if current == args.base:
-            result = git("merge", "--ff-only", "--no-overwrite-ignore", base_ref, check=False)
-            if result.returncode:
-                raise Retained("fast-forward refused: " + result.stderr.strip())
+            git_or_retain("fast-forward refused", "merge", "--ff-only", "--no-overwrite-ignore", base_ref)
         else:
             if any(e.get("branch") == local_ref for e in entries):
                 raise Retained("base checked out in another worktree")
-            # Rebase's initial reset overwrites ignored paths. Use Git's protected
-            # checkout, then restore the owned checkout before updating the base.
-            result = git("switch", "--detach", "--no-overwrite-ignore", base_ref, check=False)
-            if result.returncode:
-                raise Retained("rebase checkout refused: " + result.stderr.strip())
-            result = git("switch", "--no-overwrite-ignore", current, check=False)
-            if result.returncode:
-                raise Retained("owned checkout restore refused: " + result.stderr.strip())
+            # Rebase's reset overwrites ignored paths: probe with protected switches first.
+            git_or_retain("rebase checkout refused", "switch", "--detach", "--no-overwrite-ignore", base_ref)
+            git_or_retain("owned checkout restore refused", "switch", "--no-overwrite-ignore", current)
             git("update-ref", local_ref, ref_tip(base_ref), old)
             result = git("rebase", base_ref, check=False)
             if result.returncode:
@@ -624,47 +600,41 @@ class Parser(argparse.ArgumentParser):
         raise Failure(message)
 
 
-def nonempty_path(value):
-    if not value:
-        raise argparse.ArgumentTypeError("empty path/root is not allowed")
-    return value
+def argtype(convert, valid, message):
+    def parse(value):
+        result = convert(value)
+        if not valid(result):
+            raise argparse.ArgumentTypeError(message)
+        return result
+    return parse
 
 
-def positive_int(value):
-    number = int(value)
-    if number <= 0:
-        raise argparse.ArgumentTypeError("must be positive")
-    return number
-
-
-def positive_seconds(value):
-    number = float(value)
-    if not math.isfinite(number) or number <= 0:
-        raise argparse.ArgumentTypeError("must be positive finite seconds")
-    return number
+nonempty_path = argtype(str, bool, "empty path/root is not allowed")
+positive_int = argtype(int, lambda n: n > 0, "must be positive")
+positive_seconds = argtype(float, lambda n: math.isfinite(n) and n > 0, "must be positive finite seconds")
 
 
 def build_parser():
     parser = Parser(prog="kstack-git", description=__doc__)
     commands = parser.add_subparsers(dest="cmd", required=True)
     specifications = {
-        "delete-remote-branch": (delete_remote_branch, ("remote", "branch", "expect"), ()),
-        "remove-worktree": (remove_worktree, ("path",), ("expect-head",)),
-        "snapshot-branch-config": (snapshot_branch_config, ("branch",), ()),
-        "delete-local-branch": (delete_local_branch, ("branch", "expect", "base"), ("config-digest", "via-head")),
-        "merge-pr": (merge_pr, ("pr", "match-head"), ()),
-        "scratch-digest": (scratch_digest, ("path",), ()),
-        "delete-scratch": (delete_scratch, ("path", "expect", "root"), ()),
-        "sync-local": (sync_local, ("base",), ("owned-branch", "owned-expect")),
+        delete_remote_branch: ("remote branch expect", ""),
+        remove_worktree: ("path", "expect-head"),
+        snapshot_branch_config: ("branch", ""),
+        delete_local_branch: ("branch expect base", "config-digest via-head pr"),
+        merge_pr: ("pr match-head", ""),
+        scratch_digest: ("path", ""),
+        delete_scratch: ("path expect root", ""),
+        sync_local: ("base", "owned-branch owned-expect"),
     }
-    for name, (function, required, optional) in specifications.items():
+    for function, (required, optional) in specifications.items():
+        name = function.__name__.replace("_", "-")
         sub = commands.add_parser(name)
         sub.set_defaults(function=function)
-        for flag in required + optional:
+        required = required.split()
+        for flag in required + optional.split():
             kind = {"pr": positive_int, "path": nonempty_path, "root": nonempty_path}.get(flag, str)
             sub.add_argument("--" + flag, required=flag in required, type=kind)
-        if name == "delete-local-branch":
-            sub.add_argument("--pr", type=positive_int)
         if name in ("merge-pr", "sync-local"):
             sub.add_argument("--remote", default="origin")
         if name == "merge-pr":
@@ -676,8 +646,7 @@ def build_parser():
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    cmd = argv[0] if argv else "unknown"
-    cmd = " ".join(cmd.split())
+    cmd = " ".join((argv[0] if argv else "unknown").split())
     try:
         args = build_parser().parse_args(argv)
         cmd = args.cmd
