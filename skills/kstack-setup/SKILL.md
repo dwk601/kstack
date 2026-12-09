@@ -16,5 +16,3 @@ User config: `$KSTACK_CONFIG` > `$XDG_CONFIG_HOME/kstack/config.json` > `~/.conf
 4. User owns choices: change only requested settings; on refresh flag missing requirements only. Show diff, write, `python3 scripts/kstack-models validate --check`. Fix errors; warnings leave availability unverified. Applies to new agents.
 
 Optional `.kstack/project.json`: `base`, `checks`, app-driving `verify` (`references/verify-harness.md`), `finish` overrides. Derive `finish.deployments` from scripts/CI/docs: `name`, `paths` incl. shared/schema/config effects, `depends_on`, `environment`, `mode` (auto/manual), `apply` (manual command or merge trigger), `verify` (delivered revision/environment proof). `finish.deploy_checks` fallback verifies only. Finish preflight, not helper, validates recipes before merge.
-
-Reinstalling never overrides targets or user permissions.

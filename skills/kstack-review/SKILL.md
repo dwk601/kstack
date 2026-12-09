@@ -11,7 +11,7 @@ First: `../kstack/SKILL.md`.
 Fresh configured nonauthor. Modes:
 - Plan: identify chat plan (no SHAs); verify facts/scope/ownership/dependencies/acceptance.
 - Task: pin base/head; compare task diff to acceptance, run task checks/lint.
-- Audit: frozen head; inspect cross-task/integration/unreviewed edits, scope and regressions. Validate gates; probe rather than repeat suites.
+- Audit: frozen head; check un-task-reviewed diffs against acceptance, plus cross-task/integration edits, scope and regressions. Validate gates; probe rather than repeat suites.
 
 Trace callers/data/wire/flags/deps/config/shared state beyond diff. Prove safety from code/runtime; cite repo rules. Check correctness/edges/cause/complexity. Existing feature map missing user-visible change: FAIL.
 

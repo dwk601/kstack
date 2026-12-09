@@ -12,13 +12,13 @@ Route explicitly to `../<skill-name>/SKILL.md`:
 - Review/prove: kstack-review/kstack-verify. Strip comments: kstack-no-comments.
 - Prevent repeats/configure: kstack-improve/kstack-setup.
 
-Finish scope without reasking; report unrelated improvements only. Target edits; size tests to repo. Run real checks (syntax/startup alone insufficient); never weaken them. Required check unavailable: BLOCKED. Acceptance unmet: partial. Stop at acceptance plus checks, named blocker or budget.
+Finish scope without reasking; report unrelated improvements only. Size tests to repo. Run real checks (syntax/startup alone insufficient); never weaken them (that hides regressions). Required check unavailable: BLOCKED. Acceptance unmet: partial. Stop at acceptance plus checks, named blocker or budget.
 
-One writer per branch/worktree; workers never spawn workflows/agents. Reviewers/verifiers leave source unchanged. Plan/execute/finish/review coordinators: read `references/dispatch.md` before dispatch. Batch independent calls; update at start/milestones. Label results/evidence/blockers measured/inferred/guessed. Hand off open findings/evidence, not reasoning/transcripts. Report corrections and machine-checkable FAILs to kstack-improve; only it implements prevention.
+Delegate for independent proof (nonauthor, ideally another model) or parallel disjoint files; else work yourself. Before dispatch read `references/dispatch.md`; brief goal, why, acceptance, remaining fail/fix rounds and deadline. One writer per branch/worktree (no racing commits); workers never spawn workflows/agents. Reviewers/verifiers leave source unchanged (verdicts bind to checked revisions). Hand off findings/evidence, not reasoning/transcripts. Report corrections, machine-checkable FAILs and reported problems to kstack-improve; only it implements prevention.
 
 ## Temporary resources
 
-Use `../kstack-finish/SKILL.md` inventory and cleanup rules without starting delivery. Results/inventory in chat/stdout only. No run files anywhere (logs/notes/reports/plans/state), redirects/tee, archives or leftover-path footer. Preserve product files, app logs/config/docs and user data; requested edits allowed. Delete only exact owned overflow logs, never sweep caches.
+Use `../kstack-finish/SKILL.md` inventory and cleanup rules without starting delivery. Results/inventory in chat/stdout only. No run files anywhere (logs/notes/reports/plans/state; stale files pose as proof), redirects/tee, archives or leftover-path footer. Preserve product files, app logs/config/docs and user data; requested edits allowed. Delete only exact owned overflow logs, never sweep caches.
 
 Unavoidable scratch: inventory under TMPDIR (empty/unset: platform default). For screenshots/short recordings exclude secrets/production data; show in chat, attach via PR host upload or say “shown in chat only”. Mermaid in chat/PR only. Proof supplements observed end state.
 
