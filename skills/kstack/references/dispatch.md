@@ -1,6 +1,6 @@
 # Dispatch
 
-MODELS = absolute `../../kstack-setup/scripts/kstack-models`. `python3 "$MODELS" validate`; missing: kstack-setup. Run printed argv in assigned checkout. Start brief with role + “read <absolute kstack/SKILL.md> first”. Stdout: workers `task | SHA | files | checks + results | assumptions`, others skill format.
+MODELS = absolute `../../kstack-setup/scripts/kstack-models`. `python3 "$MODELS" validate`; missing: kstack-setup. Run printed argv in assigned checkout. Start brief with role + “read <absolute kstack/SKILL.md> first”. Stdout: workers `task | SHA | files | checks + results | assumptions | problems`, others skill format; all add `problems` (missing files/credentials, silent tool failures) or none.
 
 `HERDR_ENV=1`:
 1. `herdr pane split --current --direction right --cwd <path> --no-focus`

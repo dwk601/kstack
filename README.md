@@ -30,8 +30,8 @@ Frontmatter and `agents/openai.yaml` disable implicit invocation where supported
 |---|---|
 | [kstack](skills/kstack/SKILL.md) | Routing and shared rules |
 | [kstack-setup](skills/kstack-setup/SKILL.md) | Role harnesses/models, checks and delivery recipes |
-| [kstack-plan](skills/kstack-plan/SKILL.md) | Code-grounded plan and independent critic |
-| [kstack-execute](skills/kstack-execute/SKILL.md) | Reviewed implementation, integration and verification; no publishing |
+| [kstack-plan](skills/kstack-plan/SKILL.md) | Code-grounded plan; independent critic for multi-task/risky plans |
+| [kstack-execute](skills/kstack-execute/SKILL.md) | Implementation, integration and independent verification; no publishing |
 | [kstack-finish](skills/kstack-finish/SKILL.md) | PR → fix red → green → merge → deploy → cleanup → local sync/rebase |
 | [kstack-understand](skills/kstack-understand/SKILL.md) | Explain code |
 | [kstack-debug](skills/kstack-debug/SKILL.md) | Runtime-backed diagnosis |
@@ -70,7 +70,7 @@ Affected checks need a proven dependency selector covering shared code, config, 
 
 ## Prompt design and tests
 
-Skills use direct steps, explicit scope/completion, real checks and shared rules without repeated instructions. Based on Claude's [prompt overview](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/overview) and guides for [Fable 5.1](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-fable-5-1), [Opus 5.5](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-5) and [Sonnet 5.5](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-5). These are prompt-design references, not model defaults.
+Skills use direct steps, explicit scope/completion, real checks and shared rules without repeated instructions. Following [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/), they give goals and reasons rather than rituals: one independent completion check instead of per-step review, delegation only for independent proof or parallel work, real limits in briefs, and a `problems` field in agent reports. Based on Claude's [prompt overview](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/overview) and guides for [Fable 5.1](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-fable-5-1), [Opus 5.5](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-5) and [Sonnet 5.5](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-5). These are prompt-design references, not model defaults.
 
 ```sh
 python3 -B -m unittest discover -s tests -v
