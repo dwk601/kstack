@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 First: `../kstack/SKILL.md`.
 
-State scope/exclusions. `planner` traces code/data/state/checks; unfamiliar code: `../kstack-understand/SKILL.md`. Matching coordinator may plan, never self-criticize.
+State scope/exclusions. `planner` traces code/data/state/checks; unfamiliar code: `../kstack-understand/SKILL.md`. Coordinator plans itself only if its model equals the `planner` role model; else spawn `planner` via `kstack-models cmd planner`. Never self-criticize.
 
 Each task: goal, why, owned files, dependencies, observable acceptance, check command. Couple related edits; parallelize disjoint files only. Include live scenarios/pass criteria, perf targets, non-agent proof; flag state machines/concurrency/retries/math with properties. One task suffices if coupled.
 
