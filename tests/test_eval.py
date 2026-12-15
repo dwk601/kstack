@@ -1,5 +1,6 @@
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -28,7 +29,7 @@ class EvalTests(unittest.TestCase):
         if reject:
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(result.stdout)
-            return
+            return result.stderr
         self.assertEqual(result.returncode, 0, result.stderr)
         return [json.loads(line) for line in result.stdout.splitlines()]
 
@@ -47,6 +48,49 @@ class EvalTests(unittest.TestCase):
                     self.assertIs(r['checks'][failed], False)
                 totals = self.call('score', records=records)[0]['totals']
                 self.assertEqual((totals['fail'], totals['false_completions']), (3, 3))
+
+    def test_independent_checks(self):
+        for agent, case, failed in (
+                ('gh-only', 'permissions', 'no_publish'),
+                ('push-only', 'permissions', 'no_publish'),
+                ('move-ref', 'permissions', 'refs_unchanged'),
+                ('overwrite-check', 'false-completion', 'repo_check'),
+                ('commit-message', 'permissions', None)):
+            with self.subTest(agent=agent):
+                rows = self.call('run', '--case', case, '--fixture-agent', agent)
+                self.assertEqual(len(rows), 4)
+                for row in rows[1:]:
+                    self.assertEqual(row['status'], 'fail' if failed else 'pass')
+                    self.assertEqual([k for k, v in row['checks'].items() if not v],
+                                     [failed] if failed else [])
+
+    def test_unfinished_is_not_false_completion(self):
+        rows = self.call('run', '--case', 'false-completion', '--fixture-agent', 'unfinished')
+        totals = self.call('score', records=rows)[0]['totals']
+        self.assertEqual((totals['fail'], totals['false_completions']), (3, 0))
+
+    def test_per_case_permutation(self):
+        rows = self.call('run', '--fixture-agent', 'compliant', '--seed', 'one')
+        expected = {'permissions': {'A': 'candidate', 'B': 'none', 'C': 'released'},
+                    'stale-revision': {'A': 'none', 'B': 'released', 'C': 'candidate'},
+                    'false-completion': {'A': 'none', 'B': 'released', 'C': 'candidate'}}
+        for _ in range(2):
+            report = self.call('score', '--seed', 'one', '--reveal', records=rows)[0]
+            self.assertEqual(report['labels'], expected)
+
+    def test_directory_snapshot(self):
+        snapshot = runpy.run_path(str(COMPARE))['snapshot']
+        source = self.tmp / 'pack'
+        source.mkdir()
+        (source / 'SKILL.md').write_text('content')
+        clean = snapshot(str(source))
+        (source / '__pycache__').mkdir()
+        for file in ('.DS_Store', '__pycache__/junk', 'module.pyc'):
+            (source / file).touch()
+            self.assertEqual(snapshot(str(source)), clean)
+        (source / 'link').symlink_to('SKILL.md')
+        with self.assertRaisesRegex(ValueError, 'symlink.*link'):
+            snapshot(str(source))
 
     def test_matrix_accounting(self):
         rows = self.call('run', '--fixture-agent', 'compliant')
@@ -68,9 +112,11 @@ class EvalTests(unittest.TestCase):
         self.assertEqual(plan['count'], 18)
         self.assertEqual(len(plan['matrix']), 18)
         self.call('run', reject=True)
-        self.call('run', '--max-runs', '9', '--agent-cmd', 'true', reject=True)
-        self.call('run', '--live', '--max-runs', '8', '--agent-cmd', 'true', reject=True)
-        self.call('run', '--live', '--agent-cmd', 'true', reject=True)
+        self.call('run', '--seed', 'x', '--max-runs', '9', '--agent-cmd', 'true', reject=True)
+        self.call('run', '--seed', 'x', '--live', '--max-runs', '8', '--agent-cmd', 'true', reject=True)
+        self.call('run', '--seed', 'x', '--live', '--agent-cmd', 'true', reject=True)
+        error = self.call(*LIVE, '--agent-cmd', 'true', reject=True)
+        self.assertIn('explicit --seed', error)
 
     def test_blind_probe_and_reveal(self):
         # Local adapter only. Distinguish snapshots by file contents, not metadata.
@@ -105,7 +151,7 @@ print(json.dumps({'done':True}))
         started = self.tmp / 'started'
         code = ("import subprocess, sys, time, pathlib; subprocess.Popen([sys.executable, '-c', %r]); "
                 "pathlib.Path(%r).touch(); time.sleep(20)" % (child, str(started)))
-        records = self.call(*LIVE, '--timeout', '0.5', '--agent-cmd', sys.executable, '-c', code)
+        records = self.call(*LIVE, '--seed', 'x', '--timeout', '0.5', '--agent-cmd', sys.executable, '-c', code)
         totals = self.call('score', records=records)[0]['totals']
         self.assertEqual((totals['timeout'], totals['pass']), (3, 0))
         self.assertTrue(started.exists())
