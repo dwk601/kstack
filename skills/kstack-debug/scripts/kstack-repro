@@ -100,11 +100,16 @@ def main():
         cli.error(str(exc))
 
 
+INTERRUPTS = (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT)
+
+
 def interrupt(signum, frame):
+    for sig in INTERRUPTS:
+        signal.signal(sig, signal.SIG_IGN)
     raise SystemExit(128 + signum)
 
 
 if __name__ == '__main__':
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT):
+    for sig in INTERRUPTS:
         signal.signal(sig, interrupt)
     raise SystemExit(main())

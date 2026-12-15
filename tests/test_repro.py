@@ -102,9 +102,19 @@ class ReproTests(unittest.TestCase):
         self.assert_dead(pids)
 
     def test_interrupted_probe(self):
+        self.check_interrupts((signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT))
+
+    def test_repeated_interrupt_during_cleanup(self):
+        for index in range(1000):
+            (self.repo / f'fixture-{index}').touch()
+        self.git('add', '--', 'fixture-*')
+        self.git('commit', '-qm', 'Make clone removal measurable')
+        self.check_interrupts((signal.SIGTERM, signal.SIGHUP), second=signal.SIGTERM)
+
+    def check_interrupts(self, signals, second=None):
         before = self.snapshot()
-        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
-            with self.subTest(signal=sig):
+        for sig in signals:
+            with self.subTest(signal=sig, second=second):
                 ready = self.tmp.parent / sig.name
                 command = 'slow=sleep 10 & echo $$ $! > "$TMPDIR/../' + sig.name + '"; wait'
                 with subprocess.Popen([str(CLI), 'compare', '--baseline', 'HEAD^',
@@ -120,6 +130,16 @@ class ReproTests(unittest.TestCase):
                         pids = ready.read_text().split()
                         self.assertEqual(len(pids), 2)
                         child.send_signal(sig)
+                        if second is not None:
+                            # Wait for the probe shell to be reaped before interrupting cleanup.
+                            while time.monotonic() < deadline:
+                                try:
+                                    os.kill(int(pids[0]), 0)
+                                except ProcessLookupError:
+                                    break
+                                time.sleep(0.001)
+                            self.assertIsNone(child.poll())
+                            child.send_signal(second)
                         self.assertEqual(child.wait(timeout=5), 128 + sig)
                     finally:
                         if child.poll() is None:
