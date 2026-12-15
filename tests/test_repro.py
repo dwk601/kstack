@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import time
@@ -53,6 +54,17 @@ class ReproTests(unittest.TestCase):
             self.assertTrue(result.stdout.splitlines()[-1].startswith(verdict), result)
         return result.stdout
 
+    def test_missing_command(self):
+        result = subprocess.run([str(CLI)], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertIn('usage:', result.stderr)
+
+    def test_alternating_order(self):
+        self.compare('ALREADY_FIXED', '--repeat', '3',
+                     case='bug=cat state >> "$TMPDIR/../order"; grep -q fixed state')
+        self.assertEqual((self.tmp.parent / 'order').read_text().splitlines(),
+                         ['broken', 'fixed', 'fixed', 'broken', 'broken', 'fixed'])
+
     def test_fixed(self):
         self.compare('ALREADY_FIXED')
 
@@ -87,6 +99,36 @@ class ReproTests(unittest.TestCase):
         self.assertIn('timeout', out)
         pids = (self.tmp.parent / 'pids').read_text().splitlines()
         self.assertEqual(len(pids), 4)
+        self.assert_dead(pids)
+
+    def test_interrupted_probe(self):
+        before = self.snapshot()
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT):
+            with self.subTest(signal=sig):
+                ready = self.tmp.parent / sig.name
+                command = 'slow=sleep 10 & echo $$ $! > "$TMPDIR/../' + sig.name + '"; wait'
+                with subprocess.Popen([str(CLI), 'compare', '--baseline', 'HEAD^',
+                                       '--candidate', 'HEAD', '--base', 'HEAD', '--repro', command],
+                                      cwd=self.repo, env=dict(os.environ, TMPDIR=str(self.tmp)),
+                                      stdout=subprocess.DEVNULL) as child:
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not ready.exists() or not ready.stat().st_size:
+                            self.assertIsNone(child.poll())
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.01)
+                        pids = ready.read_text().split()
+                        self.assertEqual(len(pids), 2)
+                        child.send_signal(sig)
+                        self.assertEqual(child.wait(timeout=5), 128 + sig)
+                    finally:
+                        if child.poll() is None:
+                            child.terminate()
+                self.assert_dead(pids)
+                self.assertEqual([], list(self.tmp.iterdir()))
+                self.assertEqual(before, self.snapshot())
+
+    def assert_dead(self, pids):
         for pid in pids:
             for _ in range(100):
                 try:
@@ -95,7 +137,7 @@ class ReproTests(unittest.TestCase):
                     break
                 time.sleep(0.01)
             else:
-                self.fail(f'child {pid} survived timeout')
+                self.fail(f'child {pid} survived probe cleanup')
 
     def test_unknown(self):
         self.compare(None, candidate='missing', code=2)

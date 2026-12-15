@@ -21,7 +21,7 @@ From the repo, point REPRO at this skill's `scripts/kstack-repro`:
   --repro "symptom=$PROBE" --repeat 2 --timeout 60
 ```
 
-Use trusted, repeatable, self-contained probes only: disposable shared clones aren't a sandbox. Repeat `--repro` for related cases. Return 0 for absent, 1 only for the observed symptom, anything else for setup or test errors. Report pinned revisions, artifact and case results. INCONCLUSIVE (3): resolve missing baseline, instability or untestable cases before claiming a fix; invocation/Git errors (2) are blockers.
+Use trusted, repeatable, self-contained probes only: disposable shared clones aren't a sandbox. Repeat `--repro` for related cases. Each side reuses its clone across repeats and cases, so probes must clean up their own writes. Return 0 for absent, 1 only for the observed symptom, anything else for setup or test errors. Report pinned revisions, artifact and case results. INCONCLUSIVE (3): resolve missing baseline, instability or untestable cases before claiming a fix; invocation/Git errors (2) are blockers.
 
 ALREADY_FIXED or IN_PROGRESS: report evidence and stop without a patch. PARTIAL or STILL_REPRODUCIBLE: report remaining cases; route requested follow-up through kstack-plan on your own branch. Never edit or push to someone else's PR or open a competing PR.
 
