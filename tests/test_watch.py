@@ -76,6 +76,66 @@ class Decisions(unittest.TestCase):
         self.assertEqual(w.decide(pending, ARGS)['reasons'], dict(ci_pending=['lint'],
                          review_required=True, queued=True, mergeability_unknown=True))
 
+    def test_decision_order(self):
+        for fields, expected in [
+                (dict(checks=[BAD], reviewDecision='REVIEW_REQUIRED'), 'FAILING'),
+                (dict(checks=[], reviewDecision='REVIEW_REQUIRED'), 'PENDING'),
+                (dict(checks=[], headRefOid=TIP), 'CHANGED'),
+                (dict(checks=[], isDraft=True), 'FAILING')]:
+            with self.subTest(fields=fields):
+                self.assertEqual(w.decide(dict(FACTS, **fields), ARGS)['decision'], expected)
+        behind = w.decide(dict(FACTS, mergeStateStatus='BEHIND'), ARGS)
+        self.assertEqual(behind['decision'], 'CHANGED')
+        self.assertEqual(behind['reasons'], {'base_behind': True})
+        for status in ('BLOCKED', 'UNSTABLE'):
+            self.assertEqual(w.decide(dict(FACTS, mergeStateStatus=status), ARGS),
+                             dict(decision='UNKNOWN', reason='unexplained_' + status.lower()))
+        merged = w.decide(dict(FACTS, state='MERGED'), ARGS)
+        self.assertEqual(merged['decision'], 'MERGED')
+        self.assertIs(merged['head_matches'], True)
+
+    def test_incomplete_snapshot(self):
+        for value in (None, 0, 1, 'false'):
+            with self.subTest(value=value):
+                checks = connection([GOOD], True)
+                checks['pageInfo']['hasNextPage'] = value
+                pages = iter([page(checks=checks), page()])
+                self.assertEqual(w.watch(ARGS, read=lambda *_: next(pages))['decision'], 'UNKNOWN')
+                facts = dict(FACTS, threads=[dict(isResolved=value)])
+                self.assertEqual(w.decide(facts, ARGS)['decision'], 'UNKNOWN')
+        stale = page()
+        stale['data']['repository']['pullRequest']['commits']['nodes'][0]['commit']['oid'] = TIP
+        self.assertEqual(w.watch(ARGS, read=lambda *_: stale)['decision'], 'UNKNOWN')
+
+    def test_status_read_timeout(self):
+        now = 0
+        def fetch(args, cursors, timeout):
+            nonlocal now
+            self.assertEqual(now, 0, 'another page requested after deadline')
+            now += 61
+            return page(checks=connection([GOOD], True))
+
+        result = w.watch(ARGS, clock=lambda: now, read=fetch)
+        self.assertEqual(result, dict(decision='UNKNOWN', reason='read_timeout'))
+
+    def test_consecutive_failures(self):
+        args = Namespace(**vars(ARGS))
+        args.command, args.deadline = 'wait', 1000
+        for tail, expected in [([None, None, page()], 'READY'), ([None] * 3, 'UNKNOWN')]:
+            with self.subTest(expected=expected):
+                responses = [None, page(mergeable='UNKNOWN')] + tail
+                def fetch(*_):
+                    response = responses.pop(0)
+                    if response is None:
+                        raise OSError
+                    return response
+
+                result = w.watch(args, lambda: 0, lambda _: None, fetch)
+                self.assertEqual(result['decision'], expected)
+                self.assertFalse(responses)
+                if expected == 'UNKNOWN':
+                    self.assertEqual(result['reason'], 'api_failure')
+
     def test_invalid(self):
         for key in FACTS:
             partial = FACTS.copy()
@@ -137,7 +197,9 @@ class Decisions(unittest.TestCase):
 
 
 class CLI(unittest.TestCase):
-    def run_fake(self, command, expected, *responses, flags=()):
+    pins = ('--pr', '1', '--repo', 'o/r', '--expect-head', HEAD)
+
+    def run_fake(self, command, expected, *responses, flags=(), pins=pins):
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp) / 'gh'
             fake.write_text('''#!/usr/bin/env python3
@@ -151,8 +213,8 @@ print(json.dumps(json.loads(os.environ['PAGES'])[len(calls)-1]))
 ''')
             fake.chmod(0o755)
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'], PAGES=json.dumps(responses))
-            result = subprocess.run([SCRIPT, command, '--pr', '1', '--repo', 'o/r', '--expect-head', HEAD,
-                                     *flags], capture_output=True, text=True, env=env, timeout=10)
+            result = subprocess.run([SCRIPT, command, *pins, *flags], capture_output=True,
+                                    text=True, env=env, timeout=10)
             self.assertEqual(result.returncode, expected, result)
             if expected == 2:
                 self.assertFalse((Path(tmp) / 'calls').exists())
@@ -169,6 +231,27 @@ print(json.dumps(json.loads(os.environ['PAGES'])[len(calls)-1]))
                 return result.stdout.split(':')[0]
             self.assertEqual(len(result.stdout.splitlines()), 1)
             return json.loads(result.stdout)['decision']
+
+    def test_required_pins(self):
+        for i in range(0, len(self.pins), 2):
+            with self.subTest(missing=self.pins[i]):
+                self.run_fake('status', 2, pins=self.pins[:i] + self.pins[i + 2:])
+
+    def test_bad_pins(self):
+        for repo in ('owner', '/repo', 'owner/', 'a/b/c', 'a/b!', 'a b/c'):
+            with self.subTest(repo=repo):
+                self.run_fake('status', 2, flags=['--repo', repo])
+        self.run_fake('status', 2, flags=['--expect-head', HEAD[:7]])
+
+    def test_budget_usage(self):
+        self.run_fake('wait', 2, flags=['--deadline', '1', '--timeout-seconds', '10'])
+        for flag in ('--deadline', '--timeout-seconds'):
+            for value in ('nan', 'inf', '0', '-1'):
+                with self.subTest(flag=flag, value=value):
+                    self.run_fake('wait', 2, flags=[flag, value])
+            for command in ('status', 'explain'):
+                with self.subTest(flag=flag, command=command):
+                    self.run_fake(command, 2, flags=[flag, '10'])
 
     def test_pages(self):
         for name, good, bad in [('checks', GOOD, BAD), ('threads', dict(isResolved=True), dict(isResolved=False)),
