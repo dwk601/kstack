@@ -46,16 +46,16 @@ class DoctorTest(unittest.TestCase):
             '`../kstack/SKILL.md` `python3 scripts/helper` [help](references/help.md)')
         shutil.copytree(self.source, self.root)
 
-    def invoke(self, *args, code=0):
+    def invoke(self, *args, code=0, env=None, launcher=()):
         before = digest(self.home)
-        result = subprocess.run([sys.executable, '-B', DOCTOR, *args], cwd=self.home,
-                                env={'HOME': str(self.home)}, capture_output=True, text=True)
+        result = subprocess.run([sys.executable, '-B', *launcher, DOCTOR, *args], cwd=self.home,
+                                env={'HOME': str(self.home), **(env or {})}, capture_output=True, text=True)
         self.assertEqual(before, digest(self.home))
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout
 
-    def scan(self, *args, code=0):
-        return json.loads(self.invoke('--source', self.source, '--json', *args, code=code))
+    def scan(self, *args, **kwargs):
+        return json.loads(self.invoke('--source', self.source, '--json', *args, **kwargs))
 
     def test_clean_and_ignored(self):
         (self.home / '.unused/skills').mkdir(parents=True)
@@ -98,6 +98,60 @@ class DoctorTest(unittest.TestCase):
         self.assertEqual([r['status'] for r in self.scan(code=1)], ['divergent', 'broken-link'])
         (self.root / 'kstack').unlink()
         self.assertEqual([r['status'] for r in self.scan(code=1)], ['missing', 'broken-link'])
+
+    def test_same_name_link_outside_checked_roots(self):
+        clone = self.home / 'clone/kstack-setup'
+        clone.parent.mkdir()
+        skill = self.root / 'kstack-setup'
+        skill.rename(clone)
+        skill.symlink_to(clone)
+        (clone / 'SKILL.md').write_bytes(b'other')
+        self.assertEqual([(r['skill'], r['relpath'], r['status']) for r in self.scan(code=1)],
+                         [('kstack-setup', 'SKILL.md', 'divergent')])
+
+    def test_discover_only_dangling_entry(self):
+        for name in ('kstack', 'kstack-setup'):
+            root = self.home / ('.' + name) / 'skills'
+            root.mkdir(parents=True)
+            (root / name).symlink_to('gone')
+            rows = [r for r in self.scan(code=1) if r['root'] == str(root)]
+            self.assertEqual([(r['skill'], r['status']) for r in rows if r['skill'] == name],
+                             [(name, 'broken-link')])
+
+    def test_xdg_discovery(self):
+        config = self.home / 'custom-config'
+        root = config / 'app/skills'
+        shutil.copytree(self.source, root)
+        (root / HELPER).unlink()
+        self.assertEqual(self.scan(), [])
+        rows = self.scan(env={'XDG_CONFIG_HOME': str(config)}, code=1)
+        self.assertEqual([(r['root'], r['relpath'], r['status']) for r in rows],
+                         [(str(root), 'scripts/helper', 'missing')])
+
+    def test_config_never_opened_even_through_skill_links(self):
+        default = self.home / '.config/kstack/config.json'
+        default.parent.mkdir(parents=True)
+        override = self.home / 'private.json'
+        for config, rel in ((default, 'kstack/SKILL.md'), (override, HELPER)):
+            config.write_bytes(b'{"private": true}')
+            path = self.root / rel
+            path.unlink()
+            path.symlink_to(config)
+        # Audit only the doctor process, not the fixture integrity snapshots.
+        guard = '''
+import os, runpy, sys
+protected = {os.path.expanduser('~/.config/kstack/config.json'), os.environ['KSTACK_CONFIG']}
+def audit(event, args):
+    if event == 'open' and not isinstance(args[0], int):
+        if os.path.realpath(os.fsdecode(args[0])) in protected:
+            os._exit(99)
+sys.addaudithook(audit)
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+        rows = self.scan(env={'KSTACK_CONFIG': str(override)}, launcher=('-c', guard), code=1)
+        self.assertCountEqual([(r['relpath'], r['status']) for r in rows],
+                              [('SKILL.md', 'unreadable'), ('scripts/helper', 'unreadable')])
 
     def test_copy_findings(self):
         (self.root / HELPER).chmod(0o644)
