@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Compare trusted symptom probes in two disposable checkouts."""
+import argparse
+import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+
+
+def git(*args, cwd=None, allowed=(0,)):
+    result = subprocess.run(['git', *args], cwd=cwd, stdout=subprocess.PIPE, text=True)
+    if result.returncode not in allowed:
+        raise ValueError('git failed: ' + ' '.join(args))
+    return result.stdout.rstrip('\n') if allowed == (0,) else result.returncode
+
+
+def probe(directory, command, timeout):
+    with subprocess.Popen(['/bin/sh', '-c', command], cwd=directory,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as child:
+        try:
+            code = child.wait(timeout=timeout)
+            return {0: 'clean', 1: 'reproduced'}.get(code, f'exit {code}')
+        except subprocess.TimeoutExpired:
+            return 'timeout'
+        finally:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def compare(args, cases):
+    for key in git('rev-parse', '--local-env-vars').splitlines():
+        os.environ.pop(key, None)
+    source = git('rev-parse', '--show-toplevel')
+    before, after, base = [git('rev-parse', '--verify', '--end-of-options', rev + '^{commit}')
+                           for rev in (args.baseline, args.candidate, args.base)]
+    merged = git('merge-base', '--is-ancestor', after, base, allowed=(0, 1)) == 0
+    print(f'baseline={before} candidate={after} base={base} ancestor={merged}')
+    failures = []
+    reproduced = [set(), set()]
+    with tempfile.TemporaryDirectory(prefix='kstack-repro-') as tmp:
+        paths = [Path(tmp) / side for side in ('baseline', 'candidate')]
+        for path, revision in zip(paths, (before, after)):
+            git('clone', '--quiet', '--shared', '--no-checkout', source, str(path))
+            git('config', '--remove-section', 'remote.origin', cwd=path)
+            git('checkout', '--quiet', '--detach', revision, cwd=path)
+        for name, command in cases.items():
+            runs = [[], []]
+            for index in range(args.repeat):
+                for side in (index % 2, 1 - index % 2):
+                    runs[side].append(probe(paths[side], command, args.timeout))
+            for side, label in enumerate(('baseline', 'candidate')):
+                results = runs[side]
+                print(f'{name} {label}: {", ".join(results)}')
+                if set(results) - {'clean', 'reproduced'}:
+                    failures.append(f'{name} {label} untestable')
+                elif len(set(results)) > 1:
+                    failures.append(f'{name} {label} flaky')
+                elif results[0] == 'reproduced':
+                    reproduced[side].add(name)
+    baseline, candidate = reproduced
+    if not baseline:
+        failures.append('no baseline repro')
+    if failures:
+        print('INCONCLUSIVE:', '; '.join(failures))
+        return 3
+    if not candidate:
+        print('ALREADY_FIXED' if merged else 'IN_PROGRESS')
+    else:
+        verdict = 'PARTIAL' if candidate != baseline else 'STILL_REPRODUCIBLE'
+        print(verdict, 'remaining:', ', '.join(sorted(candidate)))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    cli = parser.add_subparsers(required=True).add_parser('compare')
+    for flag in ('baseline', 'candidate', 'base'):
+        cli.add_argument('--' + flag, required=True)
+    cli.add_argument('--repro', required=True, action='append', metavar='NAME=CMD',
+                     help='trusted shell command: 0 absent, 1 reproduced, otherwise untestable')
+    cli.add_argument('--repeat', type=int, default=2)
+    cli.add_argument('--timeout', type=float, default=60)
+    args = parser.parse_args()
+    if args.repeat < 1 or not math.isfinite(args.timeout) or args.timeout <= 0:
+        cli.error('repeat and timeout must be positive and finite')
+    cases = {}
+    for spec in args.repro:
+        name, _, command = spec.partition('=')
+        if not name.strip() or not command.strip() or name in cases:
+            cli.error('expected unique NAME=CMD')
+        cases[name] = command
+    try:
+        return compare(args, cases)
+    except (OSError, ValueError) as exc:
+        cli.error(str(exc))
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    raise SystemExit(main())
