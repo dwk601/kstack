@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Read-only GitHub PR snapshots. No local state or policy decisions."""
+import argparse
+import json
+import math
+import re
+import subprocess
+import sys
+import time
+
+
+CODES = dict(READY=0, UNKNOWN=1, PENDING=3, TIMEOUT=3, FAILING=4,
+             CHANGED=5, NO_CI=6, MERGED=7, CLOSED=7)
+QUERY = '''query Watch($owner:String!, $repo:String!, $pr:Int!,
+                       $checks:String, $threads:String, $reviews:String) {
+ repository(owner:$owner, name:$repo) { pullRequest(number:$pr) {
+  state isDraft headRefOid baseRefName baseRef { target { oid } }
+  mergeable mergeStateStatus reviewDecision mergeQueueEntry { id }
+  commits(last:1) { nodes { commit { oid statusCheckRollup {
+   contexts(first:100, after:$checks) {
+    nodes { __typename ... on CheckRun { name status conclusion }
+                        ... on StatusContext { context state } }
+    pageInfo { hasNextPage endCursor }
+   }
+  } } } }
+  reviewThreads(first:100, after:$threads) {
+   nodes { isResolved } pageInfo { hasNextPage endCursor }
+  }
+  latestOpinionatedReviews(first:100, after:$reviews) {
+   nodes { state } pageInfo { hasNextPage endCursor }
+  }
+ } }
+}'''
+
+
+def require(condition):
+    if not condition:
+        raise ValueError('incomplete or unexpected data')
+
+
+def text(value):
+    require(isinstance(value, str) and value.strip())
+    return value
+
+
+def sha(value):
+    require(re.fullmatch('[0-9a-fA-F]{40}', text(value)))
+    return value.lower()
+
+
+def enum(value, choices):
+    require(text(value) in choices.split())
+    return value
+
+
+def check(node):
+    kind = enum(node['__typename'], 'CheckRun StatusContext')
+    if kind == 'StatusContext':
+        state = enum(node['state'], 'EXPECTED PENDING ERROR FAILURE SUCCESS')
+        return text(node['context']), state
+    status = enum(node['status'], 'COMPLETED IN_PROGRESS PENDING QUEUED REQUESTED WAITING')
+    result = node['conclusion']
+    if status != 'COMPLETED':
+        require(result is None)
+        return text(node['name']), 'PENDING'
+    return text(node['name']), enum(result, 'SUCCESS SKIPPED NEUTRAL FAILURE CANCELLED '
+                                    'TIMED_OUT ACTION_REQUIRED STALE STARTUP_FAILURE')
+
+
+def unknown(reason):
+    return dict(decision='UNKNOWN', reason=reason)
+
+
+def decide(facts, args):
+    try:
+        return classify(facts, args)
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError):
+        return unknown('invalid_snapshot')
+
+
+def classify(f, args):
+    require(f['complete'] is True and type(f['isDraft']) is bool)
+    state = enum(f['state'], 'OPEN MERGED CLOSED')
+    head = sha(f['headRefOid'])
+    base = text(f['baseRefName'])
+    tip = sha(f['baseRef']['target']['oid'])
+    merge = enum(f['mergeable'], 'MERGEABLE CONFLICTING UNKNOWN')
+    status = enum(f['mergeStateStatus'], 'CLEAN HAS_HOOKS UNKNOWN DIRTY BEHIND BLOCKED UNSTABLE DRAFT')
+    review = f['reviewDecision']
+    require(review in (None, 'APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED'))
+    queued = f['mergeQueueEntry'] is not None
+    if queued:
+        text(f['mergeQueueEntry']['id'])
+    for key in ('checks', 'threads', 'reviews'):
+        require(isinstance(f[key], list))
+    opinions = [enum(r['state'], 'APPROVED CHANGES_REQUESTED') for r in f['reviews']]
+    threads = [r['isResolved'] for r in f['threads']]
+    require(all(type(v) is bool for v in threads))
+    seen, failed, running = set(), set(), set()
+    for node in f['checks']:
+        name, result = check(node)
+        seen.add(name)
+        if result in ('EXPECTED', 'PENDING'):
+            running.add(name)
+        elif result not in ('SUCCESS', 'SKIPPED', 'NEUTRAL'):
+            failed.add(name)
+    missing = set(args.expect_check) - seen
+    changed, failing, pending = {}, {}, {}
+    if head != sha(args.expect_head):
+        changed['head_changed'] = True
+    if ((args.expect_base_ref and base != args.expect_base_ref) or
+            (args.expect_base_sha and tip != sha(args.expect_base_sha))):
+        changed['base_changed'] = True
+    if status == 'BEHIND':
+        changed['base_behind'] = True
+    if merge == 'CONFLICTING' or status == 'DIRTY':
+        failing['conflict'] = True
+    if failed:
+        failing['ci_failed'] = sorted(failed)
+    if missing:
+        failing['ci_missing'] = sorted(missing)
+    if review == 'CHANGES_REQUESTED' or 'CHANGES_REQUESTED' in opinions:
+        failing['changes_requested'] = True
+    if False in threads:
+        failing['unresolved_threads'] = threads.count(False)
+    if f['isDraft'] or status == 'DRAFT':
+        failing['draft'] = True
+    if running:
+        pending['ci_pending'] = sorted(running)
+    if review == 'REVIEW_REQUIRED':
+        pending['review_required'] = True
+    if queued:
+        pending['queued'] = True
+    if ((status == 'BLOCKED' and not (failing or pending)) or
+            (status == 'UNSTABLE' and not (failed or running))):
+        return unknown('unexplained_' + status.lower())
+    if merge == 'UNKNOWN' or status == 'UNKNOWN':
+        pending['mergeability_unknown'] = True
+    evidence = dict(head=head, base_ref=base, base_sha=tip, head_matches=head == args.expect_head.lower())
+    if state != 'OPEN':
+        return dict(decision=state, **evidence)
+    for decision, reasons in [('CHANGED', changed), ('FAILING', failing), ('PENDING', pending)]:
+        if reasons:
+            return dict(decision=decision, reasons=reasons, **evidence)
+    if not seen:
+        return dict(decision='NO_CI', **evidence)
+    require(merge == 'MERGEABLE' and status in ('CLEAN', 'HAS_HOOKS'))
+    return dict(decision='READY', **evidence)
+
+
+def fetch(args, cursors, timeout):
+    owner, repo = args.repo.split('/')
+    cmd = ['gh', 'api', 'graphql', '-f', 'query=' + QUERY, '-f', 'owner=' + owner,
+           '-f', 'repo=' + repo, '-F', 'pr=' + str(args.pr)]
+    for key, cursor in cursors.items():
+        cmd.extend(['-f', key + '=' + cursor])
+    result = subprocess.run(cmd, capture_output=True, timeout=timeout, check=True)
+    return json.loads(result.stdout)
+
+
+class Expired(Exception):
+    pass
+
+
+def snapshot(args, deadline, clock, read):
+    for attempt in range(3):
+        rows = dict(checks=[], threads=[], reviews=[])
+        active = set(rows)
+        completed = {}
+        cursors = {}
+        first = None
+        for page in range(100):
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise Expired
+            response = read(args, cursors, min(30, remaining))
+            require(isinstance(response, dict) and 'errors' not in response)
+            pr = response['data']['repository']['pullRequest'].copy()
+            if first and pr['headRefOid'] != first['headRefOid']:
+                break  # discard all connections, including already completed ones
+            commit, = pr.pop('commits')['nodes']
+            require(commit['commit']['oid'] == pr['headRefOid'])
+            rollup = commit['commit']['statusCheckRollup']
+            connections = dict(threads=pr.pop('reviewThreads'), reviews=pr.pop('latestOpinionatedReviews'),
+                               checks=None if rollup is None else rollup['contexts'])
+            require(rollup is None or isinstance(connections['checks'], dict))
+            if first is None:
+                first = pr
+            require(first == pr)
+            # The query repeats the last page of shorter connections. Don't
+            # accept a change there while reading a longer connection.
+            for key, previous in completed.items():
+                require(previous == connections[key])
+            for key in tuple(active):
+                if key == 'checks' and rollup is None:
+                    require(key not in cursors)
+                    completed[key] = None
+                    active.remove(key)
+                    continue
+                conn = connections[key]
+                nodes, info = conn['nodes'], conn['pageInfo']
+                require(isinstance(nodes, list) and type(info['hasNextPage']) is bool)
+                rows[key].extend(nodes)
+                cursor = info['endCursor']
+                if info['hasNextPage']:
+                    require(nodes and text(cursor) != cursors.get(key))
+                    cursors[key] = cursor
+                else:
+                    require(cursor is None or text(cursor))
+                    completed[key] = conn
+                    active.remove(key)
+            if not active:
+                return decide(dict(pr, complete=True, **rows), args)
+        else:
+            return unknown('page_limit')
+    return unknown('unstable_head')
+
+
+def watch(args, clock=time.time, sleep=time.sleep, read=fetch):
+    waiting = args.command == 'wait'
+    deadline = args.deadline if args.deadline is not None else clock() + (args.timeout_seconds or 60)
+    last, delay, failures = None, 2, 0
+    while clock() < deadline:
+        try:
+            last = snapshot(args, deadline, clock, read)
+            failures = 0
+        except Expired:
+            break
+        except (OSError, subprocess.SubprocessError):
+            last = unknown('api_failure')
+            failures += 1
+        except (KeyError, ValueError, TypeError, IndexError, AttributeError, RecursionError):
+            return unknown('invalid_response')
+        if not waiting:
+            return last
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        if last['decision'] != 'PENDING' and not 0 < failures < 3:
+            return last
+        sleep(min(delay, remaining))
+        delay = min(delay * 2, 60)
+    return dict(decision='TIMEOUT', last=last) if waiting else unknown('read_timeout')
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('command', choices=('status', 'wait', 'explain'))
+    parser.add_argument('--repo', required=True)
+    parser.add_argument('--pr', type=int, required=True)
+    parser.add_argument('--expect-head', required=True, type=sha)
+    parser.add_argument('--expect-base-ref', type=text)
+    parser.add_argument('--expect-base-sha', type=sha)
+    parser.add_argument('--expect-check', type=text, action='append', default=[])
+    budget = parser.add_mutually_exclusive_group()
+    budget.add_argument('--deadline', type=float)
+    budget.add_argument('--timeout-seconds', type=float)
+    args = parser.parse_args()
+    if args.pr <= 0 or not re.fullmatch(r'[\w.-]+/[\w.-]+', args.repo):
+        parser.error('expected --repo owner/name and positive --pr')
+    limit = args.deadline if args.deadline is not None else args.timeout_seconds
+    if (args.command == 'wait') != (limit is not None):
+        parser.error('supply --deadline or --timeout-seconds for wait only')
+    if limit is not None and (not math.isfinite(limit) or limit <= 0):
+        parser.error('expected positive finite time')
+    result = watch(args)
+    decision = result['decision']
+    if args.command == 'explain':
+        print(decision + ': ' + ', '.join(k + '=' + json.dumps(v) for k, v in result.items() if k != 'decision'))
+    else:
+        print(json.dumps(result, sort_keys=True))
+    return CODES[decision]
+
+
+if __name__ == '__main__':
+    sys.exit(main())

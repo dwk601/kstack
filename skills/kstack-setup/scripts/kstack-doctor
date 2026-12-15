@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Compare installed kstack skills without modifying either tree."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or HOME / '.config')
+PRIVATE = {os.path.realpath(p) for p in (
+    HOME / '.config/kstack/config.json', CONFIG / 'kstack/config.json',
+    os.environ.get('KSTACK_CONFIG') or CONFIG / 'kstack/config.json')}
+
+
+def discover():
+    candidates = {HOME / '.agents/skills', *HOME.glob('.*/skills'),
+                  *CONFIG.glob('*/skills')}
+    for path in sorted(candidates):
+        if os.path.lexists(path / 'kstack') or any(path.glob('kstack-*')):
+            yield path
+
+
+def read(path):
+    mode = path.stat().st_mode
+    if os.path.realpath(path) in PRIVATE or not stat.S_ISREG(mode) or not mode & 0o444:
+        raise OSError('not a readable skill file: ' + str(path))
+    with path.open('rb') as stream:
+        return stream.read()
+
+
+# Concrete pack paths, not placeholders or prose like "from scripts/docs/CI".
+REFERENCE = re.compile(r'(?<![\w/])(?:\.\./kstack[\w.-]*/[\w./-]+|'
+                       r'(?:\./)?(?:scripts|references|agents)/[\w.-]+(?![\w./-]))')
+
+
+def references(skill, report):
+    text = read(skill / 'SKILL.md').decode('utf-8', errors='replace')
+    paths = set(REFERENCE.findall(text))
+    for code in re.findall(r'`([^`\n]+)`', text):
+        paths.update(re.findall(r'(?<![\w./])(?:\.{1,2}/|(?:scripts|references|agents)/)[\w./-]+', code))
+    paths.update(re.findall(r'\]\((?![a-z]+:|/|#)([^\s)#]+)', text))
+    for rel in sorted(paths):
+        rel = rel.rstrip('.')
+        try:
+            (skill / rel).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            report(rel, 'missing', 'referenced by SKILL.md')
+        except OSError as exc:
+            report(rel, 'unreadable', str(exc))
+
+
+def children(path):
+    return {p.name for p in path.iterdir() if p.name not in ('__pycache__', '.DS_Store')
+            and not p.name.endswith('.pyc')}
+
+
+def missing(source, rel, report):
+    report(rel, 'missing')
+    path = source / rel
+    if not path.is_symlink() and path.is_dir():
+        for name in sorted(children(path)):
+            missing(source, rel / name, report)
+
+
+def compare(source, installed, report, rel=Path('.'), ancestors=()):
+    left, right = source / rel, installed / rel
+    try:
+        a, b = left.stat(), right.stat()
+        if stat.S_ISDIR(a.st_mode) and stat.S_ISDIR(b.st_mode):
+            pair = (a.st_dev, a.st_ino, b.st_dev, b.st_ino)
+            if pair in ancestors:
+                raise OSError('directory cycle')
+            expected, actual = children(left), children(right)
+            for name in sorted(expected | actual):
+                child = rel / name
+                if name not in expected:
+                    report(child, 'extra')
+                elif name not in actual:
+                    missing(source, child, report)
+                else:
+                    compare(source, installed, report, child, ancestors + (pair,))
+        elif stat.S_IFMT(a.st_mode) != stat.S_IFMT(b.st_mode):
+            report(rel, 'missing', 'different file type')
+        else:
+            first, second = (hashlib.sha256(read(p)).hexdigest() for p in (left, right))
+            if first != second:
+                report(rel, 'divergent', f'sha256 source={first} installed={second}')
+            if (a.st_mode ^ b.st_mode) & 0o111:
+                report(rel, 'mode', f'source={a.st_mode & 0o777:o} installed={b.st_mode & 0o777:o}')
+    except OSError as exc:
+        report(rel, 'unreadable', str(exc))
+
+
+def check(source, roots):
+    rows = []
+
+    def report(rel, status, detail=''):
+        rows.append(dict(root=str(root), skill=name, relpath=str(rel), status=status, detail=detail))
+
+    root, name = source, '-'
+    try:
+        roster = {p.name for p in source.iterdir() if p.name.startswith('kstack')
+                  and (p / 'SKILL.md').is_file()}
+    except OSError as exc:
+        report('.', 'unreadable', str(exc))
+        return rows
+    checked = {os.path.realpath(p) for p in roots} | {str(source)}
+    for root in roots:
+        name = '-'
+        try:
+            entries = {p.name for p in root.iterdir() if p.name.startswith('kstack')}
+        except FileNotFoundError:
+            entries = set()
+        except OSError as exc:
+            report('.', 'unreadable', str(exc))
+            continue
+        for name in sorted(entries | roster):
+            path = root / name
+            try:
+                if name not in roster:
+                    report('.', 'extra-skill')
+                elif name not in entries:
+                    report('.', 'missing')
+                elif path.is_symlink() and not path.exists():
+                    report('.', 'broken-link', os.readlink(path))
+                elif os.path.realpath(root) == str(source):
+                    references(path, report)
+                elif path.is_symlink() and (target := path.resolve()).name == name and str(target.parent) in checked:
+                    report('.', 'link', str(target))
+                else:
+                    compare(source / name, path, report)
+            except (OSError, RuntimeError) as exc:
+                report('.', 'unreadable', str(exc))
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument('--root', type=Path, action='append')
+    parser.add_argument('--json', action='store_true')
+    args = parser.parse_args()
+    rows = check(args.source.resolve(), args.root or list(discover()))
+    if args.json:
+        print(json.dumps(rows))
+    else:
+        print('root | skill | relpath | status | detail')
+        for row in rows:
+            print(' | '.join(row.values()))
+    return int(any(row['status'] != 'link' for row in rows))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
