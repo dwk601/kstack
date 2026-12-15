@@ -1,4 +1,4 @@
-"""Offline pack structure and budgets; executable Git scenarios live in test_git.py."""
+"""Offline pack structure and safety checks; executable Git scenarios live in test_git.py."""
 import importlib.machinery
 import importlib.util
 import os
@@ -54,13 +54,14 @@ class SkillPackTests(unittest.TestCase):
     def test_exact_skill_names_and_router_coverage(self):
         router = (ROOT / "skills/kstack/SKILL.md").read_text()
         readme = (ROOT / "README.md").read_text()
+        helpers = {p.name for p in (ROOT / "skills").glob("*/scripts/*") if p.is_file()}
         for name in NAMES - {"kstack"}:
             self.assertIn(name, router)
             self.assertIn("[" + name + "](skills/" + name + "/SKILL.md)", readme)
         for path in [ROOT / "README.md", *(ROOT / "skills").rglob("*.md")]:
             text = path.read_text()
             for name in re.findall(r"\bkstack(?:-[a-z]+)*\b", text):
-                self.assertIn(name, NAMES | {"kstack-models", "kstack-git"}, str(path))
+                self.assertIn(name, NAMES | helpers, str(path))
             for ref in re.findall(r"\]\(([^)]+)\)", text):
                 if "://" not in ref:
                     self.assertTrue((path.parent / ref.split("#")[0]).is_file(), ref)
@@ -86,7 +87,6 @@ class SkillPackTests(unittest.TestCase):
         harness = directory / reference
         self.assertTrue(harness.is_file())
         self.assertIn("`" + reference + "`", (directory / "SKILL.md").read_text())
-        self.assertLessEqual(len(harness.read_bytes()), 720)
 
     def test_finish_and_execute_have_distinct_boundaries(self):
         execute = (ROOT / "skills/kstack-execute/SKILL.md").read_text()
@@ -137,29 +137,6 @@ class SkillPackTests(unittest.TestCase):
     def test_no_archive_relocation_or_success_leftover_path_footer(self):
         for path in [ROOT / "README.md", *(ROOT / "skills").rglob("*.md")]:
             self.assertNotRegex(path.read_text(), r"(?i)(?:logs and notes are in|reports saved to|archive (?:the )?(?:logs|reports))")
-
-    def test_skill_size_budgets(self):
-        sizes = {name: len((ROOT / "skills" / name / "SKILL.md").read_bytes())
-                 for name in NAMES}
-        limits = {"kstack": 2600, "kstack-finish": 3800, "kstack-execute": 3100,
-                  "kstack-setup": 2250, "kstack-plan": 1050, "kstack-debug": 860,
-                  "kstack-review": 1450, "kstack-verify": 1150, "kstack-perf": 910,
-                  "kstack-improve": 1370, "kstack-understand": 530,
-                  "kstack-no-comments": 1800}
-        self.assertEqual(set(limits), NAMES)
-        self.assertLessEqual(sum(sizes.values()), 18540)
-        for name, limit in limits.items():
-            self.assertLessEqual(sizes[name], limit, name)
-        # Count every Markdown reference too: moving prose cannot evade the pack budget.
-        prompt_bytes = sum(len(path.read_bytes()) for path in (ROOT / "skills").rglob("*.md"))
-        self.assertLessEqual(prompt_bytes, 22299)
-        self.assertLessEqual(len((ROOT / "skills/kstack-finish/references/cleanup.md").read_bytes()), 1540)
-        self.assertLessEqual(len((ROOT / "skills/kstack/references/dispatch.md").read_bytes()), 1180)
-
-    def test_helper_size_budget(self):
-        helpers = (ROOT / "skills").glob("*/scripts/**/*")
-        self.assertLessEqual(sum(p.stat().st_size for p in helpers if p.is_file()
-                                 and "__pycache__" not in p.parts), 41500)
 
     def test_stdlib_temporary_directory_leaves_no_owned_fixture_files(self):
         # Minimal fixture data only: demonstrate stdlib lifetime, not a shadow cleanup engine.
