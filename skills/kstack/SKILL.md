@@ -10,6 +10,7 @@ Route explicitly to `../<skill-name>/SKILL.md`:
 - Change: kstack-plan → kstack-execute. Publish/merge/deploy only via kstack-finish.
 - Explain: kstack-understand. Diagnose/measure read-only: kstack-debug/kstack-perf.
 - Review/prove: kstack-review/kstack-verify. Strip comments: kstack-no-comments.
+- Evaluate skill changes: kstack-eval.
 - Prevent repeats/configure: kstack-improve/kstack-setup.
 
 Finish scope without reasking; report unrelated improvements only. Size tests to repo. Run real checks (syntax/startup alone insufficient); never weaken them (that hides regressions). Required check unavailable: BLOCKED. Acceptance unmet: partial. Stop at acceptance plus checks, named blocker or budget.

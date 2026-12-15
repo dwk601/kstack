@@ -34,6 +34,7 @@ Configure with `kstack-setup`, run `kstack <task>`, ship with `kstack-finish`, u
 | [kstack-verify](skills/kstack-verify/SKILL.md) | Test real behavior |
 | [kstack-perf](skills/kstack-perf/SKILL.md) | Measure performance |
 | [kstack-improve](skills/kstack-improve/SKILL.md) | Prevent repeated mistakes |
+| [kstack-eval](skills/kstack-eval/SKILL.md) | Compare skill revisions with blinded regression cases |
 | [kstack-no-comments](skills/kstack-no-comments/SKILL.md) | Remove unneeded comments |
 
 ## Configuration
