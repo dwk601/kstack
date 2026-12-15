@@ -83,6 +83,44 @@ class ProblemsTest(unittest.TestCase):
         self.assertIs(example_cfg["finish"]["allow_merge"], False)
         self.assertIs(example_cfg["finish"]["allow_deploy"], False)
 
+        self.assertIsNone(example_cfg["roles"]["plan_critic"])
+        self.assert_critic_disabled(example_cfg)
+
+    def assert_critic_disabled(self, config, *args):
+        r = run_cli(config, "cmd", "plan_critic", *args)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr, "kstack: role plan_critic is disabled\n")
+
+    def test_optional_critic(self):
+        for value in (None, DELETE):
+            with self.subTest(value=value):
+                c = cfg(roles__plan_critic=value, models__builder__model="openai-codex/gpt-6.3-astra",
+                        models__builder__effort="low")
+                r = run_cli(c, "validate")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("plan_critic           disabled", run_cli(c, "show").stdout.splitlines())
+                self.assertEqual(run_cli(c, "cmd", "workers").stdout.strip(),
+                                 "pi --model openai-codex/gpt-6.3-astra:low")
+                for args in ((), ("--oneshot",), ("--herdr", "c", "--pane", "p2")):
+                    self.assert_critic_disabled(c, *args)
+
+    def test_invalid_critic_is_not_disabled(self):
+        for value in ("", False, 0, 7, {}, [], ["critic"], "missing"):
+            with self.subTest(value=value):
+                reason = "must be a preset name or null"
+                if isinstance(value, list):
+                    reason = "must be one preset name"
+                elif value == "missing":
+                    reason = "unknown model 'missing'"
+                self.assertEqual(km.problems(cfg(roles__plan_critic=value)), ["role plan_critic: " + reason])
+
+    def test_other_roles_remain_required(self):
+        for role in ("planner", "workers", "reviewer", "verifiers", "fixer"):
+            for value in (None, DELETE):
+                with self.subTest(role=role, value=value):
+                    self.assertIn(f"role {role}: not set", km.problems(cfg(**{"roles__" + role: value})))
+
     def test_allow_flags_must_be_boolean_when_present(self):
         for key in ("allow_merge", "allow_deploy"):
             for bad in ("false", "true", 0, 1, None, [], {}):

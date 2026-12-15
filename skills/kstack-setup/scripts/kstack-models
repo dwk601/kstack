@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 ROLES = ("planner", "plan_critic", "workers", "reviewer", "verifiers", "fixer")
+OPTIONAL_ROLES = ("plan_critic",)
 BUILTIN = ("pi", "codex", "claude")
 RESERVED = BUILTIN + ("custom",)
 KEYS = ("command", "oneshot", "models", "efforts", "kind")
@@ -148,8 +149,13 @@ def problems(cfg):
             bad("harness presets take no args; put them in the harness templates")
     for role in ROLES:
         names = preset_names(cfg, role)
-        if role != "verifiers" and isinstance(section(cfg, "roles").get(role), list):
+        value = section(cfg, "roles").get(role)
+        if role in OPTIONAL_ROLES and value is None:
+            continue
+        if role != "verifiers" and isinstance(value, list):
             out.append("role %s: must be one preset name" % role)
+        elif role in OPTIONAL_ROLES and (not isinstance(value, str) or not value):
+            out.append("role %s: must be a preset name or null" % role)
         elif not all(isinstance(n, str) for n in names):
             out.append("role %s: must be a preset name or a list of preset names" % role)
         else:
@@ -276,6 +282,8 @@ def main():
         print("config: %s" % config_path())
         models = section(cfg, "models")
         for role in ROLES:
+            if role in OPTIONAL_ROLES and section(cfg, "roles").get(role) is None:
+                print("%-21s disabled" % role)
             for n in preset_names(cfg, role):
                 p = section(models, n) if isinstance(n, str) else {}
                 print("%-21s %-18s %-8s %s:%s" % (role, n, p.get("cli"), p.get("model"), p.get("effort")))
@@ -311,6 +319,8 @@ def main():
         print("ok: %s" % config_path())
         return 0
     names = preset_names(cfg, a.role)
+    if not names:
+        sys.exit("kstack: role %s is disabled" % a.role)
     preset = resolve(cfg, cfg["models"][names[a.index % len(names)]])
     args = argv(preset, a.oneshot)
     if a.herdr:
