@@ -210,6 +210,8 @@ def run(args):
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         raise ValueError('positive finite timeout required')
     if args.fixture_agent:
+        if args.live:
+            raise ValueError('--live cannot be combined with --fixture-agent (use --agent-cmd)')
         mode = 'fixture'
         if args.seed is None:
             args.seed = '0'

@@ -160,6 +160,9 @@ class Decisions(unittest.TestCase):
         moved = page(headRefOid=TIP)
         self.assertEqual(read(first, moved, moved), 'CHANGED')
         self.assertEqual(read(first, page(threads=connection([dict(isResolved=False)]))), 'UNKNOWN')
+        for drift in (dict(reviewDecision='CHANGES_REQUESTED'), dict(mergeStateStatus='DIRTY')):
+            self.assertEqual(read(page(checks=connection([GOOD], True), **drift), page()), 'UNKNOWN')
+            self.assertEqual(read(first, page(**drift)), 'UNKNOWN')
         self.assertEqual(read(*([first, moved] * 3)), 'UNKNOWN')
         pages = []
         for i in range(100):
@@ -273,3 +276,24 @@ print(json.dumps(json.loads(os.environ['PAGES'])[len(calls)-1]))
         commands = {cmd for path in ROOT.rglob('*.md') for cmd in
                     re.findall(r'\bkstack-watch\s+([a-z][a-z-]*)', path.read_text())}
         self.assertEqual(commands, {'wait', 'status', 'explain'})
+
+
+class Table(unittest.TestCase):
+    def test_decision_table(self):
+        rows, other = {}, []
+        for line in (ROOT / 'skills/kstack-finish/references/watch.md').read_text().splitlines():
+            if not line.startswith('|') or line.startswith('| Decision') or set(line) <= set('|- '):
+                continue
+            for item in line.split('|')[1].split(','):
+                match = re.fullmatch(r'\s*([A-Z_]+(?: / [A-Z_]+)*) \((\d+)\)\s*', item)
+                if match is None:
+                    other.append(item.strip())
+                    continue
+                for name in match[1].split(' / '):
+                    self.assertNotIn(name, rows)
+                    rows[name] = int(match[2])
+        self.assertEqual(other, ['usage (2)'])
+        self.assertEqual(set(rows), set(w.CODES))
+        for name, code in rows.items():
+            with self.subTest(decision=name):
+                self.assertEqual(code, w.CODES[name])

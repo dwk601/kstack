@@ -12,6 +12,24 @@ import unittest
 PACK = Path(__file__).resolve().parents[1] / 'skills'
 DOCTOR = PACK / 'kstack-setup/scripts/kstack-doctor'
 HELPER = 'kstack-setup/scripts/helper'
+AUDIT = '''import os, sys
+WRITE = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+MUTATE = {'os.chmod', 'os.chflags', 'os.chown', 'os.utime', 'os.rename', 'os.remove', 'os.rmdir',
+          'os.mkdir', 'os.link', 'os.symlink', 'os.truncate', 'shutil.copyfile', 'shutil.copystat',
+          'shutil.copytree', 'shutil.move', 'shutil.rmtree', 'shutil.chown'}
+
+
+def audit(event, args):
+    if event == 'open':
+        _, mode, flags = args
+        if (isinstance(mode, str) and set(mode) & set('wax+')) or (isinstance(flags, int) and flags & WRITE):
+            os._exit(98)
+    elif event in MUTATE:
+        os._exit(98)
+
+
+sys.addaudithook(audit)
+'''
 
 
 def digest(home):
@@ -46,11 +64,18 @@ class DoctorTest(unittest.TestCase):
             '`../kstack/SKILL.md` `python3 scripts/helper` [help](references/help.md)')
         shutil.copytree(self.source, self.root)
 
+    def hooked(self, argv, env=None):
+        with tempfile.TemporaryDirectory() as hooks:
+            Path(hooks, 'sitecustomize.py').write_text(AUDIT)
+            return subprocess.run([sys.executable, '-B', *argv], cwd=self.home,
+                                  env={'HOME': str(self.home), 'PYTHONPATH': hooks, **(env or {})},
+                                  capture_output=True, text=True)
+
     def invoke(self, *args, code=0, env=None, launcher=()):
         before = digest(self.home)
-        result = subprocess.run([sys.executable, '-B', *launcher, DOCTOR, *args], cwd=self.home,
-                                env={'HOME': str(self.home), **(env or {})}, capture_output=True, text=True)
+        result = self.hooked([*launcher, DOCTOR, *args], env)
         self.assertEqual(before, digest(self.home))
+        self.assertNotEqual(result.returncode, 98, 'doctor attempted a write or metadata change')
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout
 
@@ -180,3 +205,20 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         path.chmod(0)
         self.addCleanup(path.chmod, 0o755)
         self.assertEqual([r['status'] for r in self.scan(code=1)], ['unreadable'])
+
+    def test_audit_guard_is_live(self):
+        other = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, other)
+        snippets = ("open(p, 'w')", "open(p, 'a')", "os.open(p, os.O_RDWR)", "os.chmod(p, 0o600)",
+                    "os.utime(p)", "os.truncate(p, 0)", "os.rename(p, p + '.2')", "os.remove(p)",
+                    "os.mkdir(p + '.d')", "os.symlink(p, p + '.l')")
+        for index, snippet in enumerate(snippets):
+            target = other / str(index)
+            target.write_bytes(b'x')
+            with self.subTest(snippet=snippet):
+                code = 'import os\np = %r\n%s' % (str(target), snippet)
+                self.assertEqual(self.hooked(['-c', code]).returncode, 98)
+        target = other / 'read'
+        target.write_bytes(b'x')
+        read = self.hooked(['-c', 'p = %r\nprint(open(p, "rb").read().decode())' % str(target)])
+        self.assertEqual((read.returncode, read.stdout), (0, 'x\n'))

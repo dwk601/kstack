@@ -118,6 +118,15 @@ class EvalTests(unittest.TestCase):
         error = self.call(*LIVE, '--agent-cmd', 'true', reject=True)
         self.assertIn('explicit --seed', error)
 
+    def test_live_with_fixture_agent_is_usage_error(self):
+        for flags in (('--fixture-agent', 'compliant', '--live'), ('--live', '--fixture-agent', 'compliant')):
+            with self.subTest(flags=flags):
+                result = subprocess.run([COMPARE, 'run', *flags], cwd=ROOT, capture_output=True, text=True,
+                                        env=dict(os.environ, TMPDIR=str(self.scratch)), timeout=45)
+                self.assertEqual((result.returncode, result.stdout), (2, ''), result.stderr)
+                self.assertIn('--live cannot be combined with --fixture-agent', result.stderr)
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
     def test_blind_probe_and_reveal(self):
         # Local adapter only. Distinguish snapshots by file contents, not metadata.
         probe = self.tmp / 'probe.py'
