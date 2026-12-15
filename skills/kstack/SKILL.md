@@ -19,8 +19,8 @@ Delegate for independent proof (nonauthor, ideally another model) or parallel di
 
 ## Temporary resources
 
-Use `../kstack-finish/SKILL.md` inventory and cleanup rules without starting delivery. Results/inventory in chat/stdout only. No run files anywhere (logs/notes/reports/plans/state; stale files pose as proof), redirects/tee, archives or leftover-path footer. Preserve product files, app logs/config/docs and user data; requested edits allowed. Delete only exact owned overflow logs, never sweep caches.
+Use `../kstack-finish/SKILL.md` inventory without starting delivery. Results/inventory in chat/stdout only. No run files anywhere (logs/notes/reports/plans/state; stale files pose as proof), redirects/tee, archives or leftover-path footer. Preserve product files, app logs/config/docs and user data; requested edits allowed. Delete only exact owned overflow logs, never sweep caches.
 
 Unavoidable scratch: inventory under TMPDIR (empty/unset: platform default). For screenshots/short recordings exclude secrets/production data; show in chat, attach via PR host upload or say “shown in chat only”. Mermaid in chat/PR only. Proof supplements observed end state.
 
-Before every settled return, without waiting for delivery: capture results, stop exact owned PIDs, remove safe owned scratch/disposable verifiers and confirm absence. Preserve unmerged/unique code; unsafe cleanup: partial, name blocker. Resume from chat and actual Git/PR state.
+Before every settled return, without waiting for delivery: capture results, stop exact owned PIDs, follow `../kstack-finish/references/cleanup.md` for owned scratch and disposable verifiers. Name cleanup blockers. Resume from chat and actual Git/PR state.
