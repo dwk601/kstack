@@ -151,9 +151,10 @@ class ReproTests(unittest.TestCase):
     def assert_dead(self, pids):
         for pid in pids:
             for _ in range(100):
-                try:
-                    os.kill(int(pid), 0)
-                except ProcessLookupError:
+                state = subprocess.run(['ps', '-o', 'stat=', '-p', pid],
+                                       capture_output=True, text=True).stdout.strip()
+                # A zombie is dead; only the container's init process can reap an orphan.
+                if not state or state.startswith('Z'):
                     break
                 time.sleep(0.01)
             else:

@@ -18,6 +18,11 @@ ALIASES = {'kstack-models': 'MODELS', 'kstack-repro': 'REPRO', 'kstack-compare':
 RULES = {
     'kstack': ('never weaken them', 'Reviewers/verifiers leave source unchanged',
                'stop exact owned PIDs'),
+    'kstack-cloud': (
+        'never reuse the builder', 'never answer for the user', "Merge needs the user's consent",
+        'Never merge, deploy, force-push or touch other branches', 'Change nothing, push nothing',
+        'A session status is a claim',
+    ),
     'kstack-setup': ('User owns choices: change only requested settings',),
     'kstack-finish': (
         'Merge: chat consent or user-config `finish.allow_merge=true`',
@@ -46,7 +51,7 @@ class ProseTests(unittest.TestCase):
         cls.docs = {p: p.read_text() for p in ROOT.rglob('*.md')}
 
     def test_commands(self):
-        for suffix in ('models', 'watch', 'doctor', 'compare', 'repro', 'git'):
+        for suffix in ('models', 'watch', 'doctor', 'compare', 'repro', 'git', 'session'):
             name = 'kstack-' + suffix
             helper = HELPERS[name]
             help_text = subprocess.check_output([sys.executable, '-B', helper, '--help'], text=True)
