@@ -30,7 +30,6 @@ Configure with `kstack-setup`, run `kstack <task>`, ship with `kstack-finish`, u
 | [kstack-plan](skills/kstack-plan/SKILL.md) | Plan grounded in the code |
 | [kstack-execute](skills/kstack-execute/SKILL.md) | Implement and verify, without publishing |
 | [kstack-finish](skills/kstack-finish/SKILL.md) | PR → green → merge → deploy → cleanup. `kstack-watch` polls pinned revisions read-only within a deadline. READY is evidence, not permission. |
-| [kstack-cloud](skills/kstack-cloud/SKILL.md) | Run a job in hosted Claude Code sessions: build and review in separate sessions, hand off through one GitHub branch and PR. `kstack-session` starts, messages and reads them. |
 | [kstack-understand](skills/kstack-understand/SKILL.md) | Explain code |
 | [kstack-debug](skills/kstack-debug/SKILL.md) | Reproduce symptoms and compare existing fixes in disposable clones with `kstack-repro` |
 | [kstack-review](skills/kstack-review/SKILL.md) | Independent review |

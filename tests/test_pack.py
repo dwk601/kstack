@@ -14,7 +14,6 @@ NAMES = {
     "kstack", "kstack-setup", "kstack-plan", "kstack-execute", "kstack-finish",
     "kstack-understand", "kstack-debug", "kstack-review", "kstack-verify",
     "kstack-perf", "kstack-improve", "kstack-eval", "kstack-no-comments",
-    "kstack-cloud",
 }
 
 
