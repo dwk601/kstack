@@ -20,6 +20,7 @@ STATES = ('done', 'needs_input', 'partial', 'blocked')
 WORKING, UNKNOWN = 3, 4
 SESSION = re.compile(r'(?:session|cse)_[A-Za-z0-9]+')
 CREATED = re.compile(r'View: https://claude\.ai/code/(' + SESSION.pattern + ')')
+MAY_EXIST = re.compile('Created cloud session|' + CREATED.pattern)
 RESUME = 'Reply with only: ok'
 HANDOVER = 'This session is being continued from another machine.'
 STATUS = re.compile(r'^KSTACK-STATUS (\{.*\})$')
@@ -53,6 +54,7 @@ def plain(raw):
 
 def run_terminal(argv, timeout):
     """The CLI only starts cloud sessions from a terminal, so give it one and send no keys."""
+    quoted = plain(os.fsencode(' '.join(argv)))  # The CLI may echo the brief: that is not a prompt.
     pid, fd = pty.fork()
     if pid == 0:
         os.environ['TERM'] = 'xterm-256color'
@@ -78,7 +80,7 @@ def run_terminal(argv, timeout):
                     break
             text = plain(raw)
             for prompt, reason in PROMPTS.items():
-                if prompt in text and not CREATED.search(text):
+                if prompt in text and prompt not in quoted and not MAY_EXIST.search(text):
                     raise ValueError(reason)
         return plain(raw), status
     finally:
@@ -91,10 +93,10 @@ def run_terminal(argv, timeout):
             os.waitpid(pid, 0)
 
 
-def run_claude(argv, timeout, cwd=None):
+def run_group(argv, timeout, cwd=None, stderr=subprocess.PIPE):
     """Run without a terminal; no child outlives this call, even when it is interrupted."""
-    child = subprocess.Popen(['claude', *argv], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, start_new_session=True)
+    child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=stderr, text=True, start_new_session=True)
     try:
         out, err = child.communicate(timeout=timeout)
         return child.returncode, out, err
@@ -113,7 +115,7 @@ def start(args, body):
     found = CREATED.findall(text)
     if found and not status:
         return {'session': found[-1], 'turn': turn, 'url': 'https://claude.ai/code/' + found[-1]}
-    if found or status is None:
+    if status is None or MAY_EXIST.search(text):
         raise Unknown('a session may exist: ' + text[-400:])
     raise ValueError('no session created: ' + text[-400:])
 
@@ -121,8 +123,8 @@ def start(args, body):
 def send(args, body):
     turn = secrets.token_hex(4)
     try:
-        _, out, err = run_claude(['-p', 'Message from the conductor:\n\n' + body + closing(turn), '--cloud',
-                                  args.session, '--output-format', 'json'], args.timeout)
+        _, out, err = run_group(['claude', '-p', 'Message from the conductor:\n\n' + body + closing(turn), '--cloud',
+                                 args.session, '--output-format', 'json'], args.timeout)
     except subprocess.TimeoutExpired:
         raise Unknown('send timed out; the message may be queued')
     try:
@@ -172,16 +174,19 @@ def read(args):
         # Resuming a session checks out its branch, so never do it in the caller's checkout.
         clone = Path(tmp).resolve() / 'repo'
         try:
-            subprocess.run(['git', 'clone', '--quiet', origin.stdout.strip(), str(clone)], check=True,
-                           stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=args.timeout)
+            # No stderr pipe: a persistent SSH connection would hold it open after the clone ends.
+            code, _, _ = run_group(['git', 'clone', '--quiet', origin.stdout.strip(), str(clone)],
+                                   args.timeout, stderr=subprocess.DEVNULL)
         except subprocess.SubprocessError:  # Its text holds the URL, which may hold a credential.
+            code = 1
+        if code:
             raise ValueError('cannot clone origin')
         folder = projects / re.sub(r'[^A-Za-z0-9]', '-', str(clone))
         try:
             # No tools and no project settings: repository hooks must not run on this machine.
-            code, out, err = run_claude(['--teleport', args.session, '--model', args.model, '--tools', '',
-                                         '--setting-sources', 'user', '-p', RESUME, '--output-format', 'json'],
-                                        args.timeout, clone)
+            code, out, err = run_group(['claude', '--teleport', args.session, '--model', args.model, '--tools', '',
+                                        '--setting-sources', 'user', '-p', RESUME, '--output-format', 'json'],
+                                       args.timeout, clone)
             transcripts = list(folder.glob('*.jsonl'))
             if code or len(transcripts) != 1:
                 raise ValueError('cannot read session: ' + (err or out)[-400:])

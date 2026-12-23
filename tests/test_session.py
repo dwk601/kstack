@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -48,9 +49,27 @@ elif mode == 'detached':
     for fd in (0, 1, 2):
         os.dup2(null, fd)
     time.sleep(30)
+elif mode == 'unlinked':
+    print('Created cloud session: Trust this folder?')
+    sys.exit(1)
 else:
-    print(args[-1])
+    print(args[-1], flush=True)
+    if mode == 'echo':
+        time.sleep(0.5)
+    if mode == 'title':
+        print('Created cloud session: Trust this folder?', flush=True)
+        time.sleep(0.5)
     print('Created cloud session: x\r\nView: https://claude.ai/code/session_01Abc?from=cli')
+''' % sys.executable
+# A Git transport whose server never answers; the lock is free only once this process is gone.
+STALL = r'''#!%s
+import fcntl, os, time
+from pathlib import Path
+root = Path(os.environ['FAKE_ROOT'])
+lock = open(root / 'lock', 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
+(root / 'ready').touch()
+time.sleep(30)
 ''' % sys.executable
 
 
@@ -134,6 +153,14 @@ class SessionTests(unittest.TestCase):
         out = self.start(stdin='See session_01Old. Trust this folder? Upload this repository')
         self.assertEqual(out['session'], 'session_01Abc')
 
+    def test_start_waits_out_prompts_echoed_before_the_link(self):
+        brief = 'Trust this folder? Upload this  repository'
+        self.assertEqual(self.start(mode='echo', stdin=brief)['session'], 'session_01Abc')
+        self.assertEqual(self.start(mode='title')['session'], 'session_01Abc')
+
+    def test_start_never_reports_a_created_session_as_refused(self):
+        self.assertIn('UNKNOWN', self.start(mode='unlinked', code=4))
+
     def test_start_rejects_unsafe_input_before_calling(self):
         self.start('--pack-ref', 'x; id', code=1)
         self.start(stdin=' \n', code=1)
@@ -199,6 +226,40 @@ class SessionTests(unittest.TestCase):
                 self.assert_clean()
                 with self.assertRaises(ProcessLookupError):
                     os.kill(int((self.root / 'pid').read_text()), 0)
+
+    def test_stalled_clone_leaves_no_process(self):
+        helper = self.root / 'bin/git-remote-stall'
+        helper.write_text(STALL)
+        helper.chmod(0o755)
+        subprocess.run(['git', 'remote', 'set-url', 'origin', 'stall::s3cret'], cwd=self.repo, check=True)
+        ready = self.root / 'ready'
+        for sig in (None, signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signal=sig):
+                if ready.exists():
+                    ready.unlink()
+                with subprocess.Popen([sys.executable, '-B', str(CLI), 'read', 'session_01Abc', '--turn', 't2',
+                                       '--timeout', '20' if sig else '2'], cwd=self.repo, env=self.env(),
+                                      stderr=subprocess.PIPE, text=True) as child:
+                    deadline = time.monotonic() + 10
+                    while not ready.exists():
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    if sig:
+                        child.send_signal(sig)
+                    self.assertEqual(child.wait(timeout=10), 128 + sig if sig else 1)
+                    self.assertNotIn('s3cret', child.stderr.read() if not sig else '')
+                self.assert_clean()
+                self.assert_unlocked()
+
+    def assert_unlocked(self):
+        deadline = time.monotonic() + 5
+        with open(self.root / 'lock') as lock:
+            while True:
+                try:
+                    return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline, 'a child of the clone is still running')
+                    time.sleep(0.05)
 
     def test_clone_failure_hides_the_url(self):
         subprocess.run(['git', 'remote', 'set-url', 'origin', '/missing/s3cret'], cwd=self.repo, check=True)
