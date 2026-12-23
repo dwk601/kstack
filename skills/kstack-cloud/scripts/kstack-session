@@ -95,17 +95,25 @@ def run_terminal(argv, timeout):
 
 def run_group(argv, timeout, cwd=None, stderr=subprocess.PIPE):
     """Run without a terminal; no child outlives this call, even when it is interrupted."""
-    child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=stderr, text=True, start_new_session=True)
+    child = None
+    # Hold signals until the child is known: one that lands during the launch would leak it.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
     try:
+        try:
+            child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=stderr, text=True, start_new_session=True,
+                                     preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask))
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         out, err = child.communicate(timeout=timeout)
         return child.returncode, out, err
     finally:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):  # macOS reports an exited group as EPERM.
-            pass
-        child.wait()
+        if child:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):  # macOS reports an exited group as EPERM.
+                pass
+            child.wait()
 
 
 def start(args, body):
