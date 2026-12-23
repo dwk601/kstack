@@ -18,7 +18,10 @@ import time
 PACK = 'https://github.com/dwk601/kstack.git'
 STATES = ('done', 'needs_input', 'partial', 'blocked')
 WORKING, UNKNOWN = 3, 4
-SESSION = re.compile(r'\b(?:session|cse)_[A-Za-z0-9]+')
+SESSION = re.compile(r'(?:session|cse)_[A-Za-z0-9]+')
+CREATED = re.compile(r'View: https://claude\.ai/code/(' + SESSION.pattern + ')')
+RESUME = 'Reply with only: ok'
+HANDOVER = 'This session is being continued from another machine.'
 STATUS = re.compile(r'^KSTACK-STATUS (\{.*\})$')
 PROMPTS = {
     'Trust this folder?': 'checkout is not trusted: run `claude` there once and accept it yourself',
@@ -66,12 +69,16 @@ def run_terminal(argv, timeout):
                     chunk = os.read(fd, 65536)
                 except OSError:  # Linux reports a closed terminal as EIO.
                     chunk = b''
-                if not chunk:
-                    status = os.waitpid(pid, 0)[1]
-                    break
                 raw += chunk
+                if not chunk:
+                    while status is None and time.monotonic() < deadline:
+                        done, code = os.waitpid(pid, os.WNOHANG)
+                        status = code if done else None
+                        time.sleep(0.05)
+                    break
+            text = plain(raw)
             for prompt, reason in PROMPTS.items():
-                if prompt in plain(raw):
+                if prompt in text and not CREATED.search(text):
                     raise ValueError(reason)
         return plain(raw), status
     finally:
@@ -84,61 +91,76 @@ def run_terminal(argv, timeout):
             os.waitpid(pid, 0)
 
 
+def run_claude(argv, timeout, cwd=None):
+    """Run without a terminal; no child outlives this call, even when it is interrupted."""
+    child = subprocess.Popen(['claude', *argv], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = child.communicate(timeout=timeout)
+        return child.returncode, out, err
+    finally:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):  # macOS reports an exited group as EPERM.
+            pass
+        child.wait()
+
+
 def start(args, body):
     turn = secrets.token_hex(4)
     text, status = run_terminal(['claude', '--model', args.model, '--effort', args.effort, '--cloud',
                                  brief(args.role, turn, args.pack_ref, body)], args.timeout)
-    found = SESSION.search(text)
-    if found:
-        return {'session': found.group(), 'turn': turn, 'url': 'https://claude.ai/code/' + found.group()}
-    if status is None:
-        raise Unknown('no session ID before timeout; one may exist: ' + text[-400:])
+    found = CREATED.findall(text)
+    if found and not status:
+        return {'session': found[-1], 'turn': turn, 'url': 'https://claude.ai/code/' + found[-1]}
+    if found or status is None:
+        raise Unknown('a session may exist: ' + text[-400:])
     raise ValueError('no session created: ' + text[-400:])
 
 
 def send(args, body):
     turn = secrets.token_hex(4)
     try:
-        result = subprocess.run(['claude', '-p', body + closing(turn), '--cloud', args.session,
-                                 '--output-format', 'json'], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=args.timeout)
+        _, out, err = run_claude(['-p', 'Message from the conductor:\n\n' + body + closing(turn), '--cloud',
+                                  args.session, '--output-format', 'json'], args.timeout)
     except subprocess.TimeoutExpired:
         raise Unknown('send timed out; the message may be queued')
     try:
-        reply = json.loads(result.stdout)
+        reply = json.loads(out)
     except ValueError:
-        raise ValueError('send failed: ' + (result.stderr or result.stdout)[-400:])
-    if not reply.get('ok'):
+        raise ValueError('send failed: ' + (err or out)[-400:])
+    if not isinstance(reply, dict) or 'ok' not in reply:
+        raise Unknown('unexpected reply; the message may be queued: ' + out[-400:])
+    if not reply['ok']:
         raise ValueError('send failed: ' + str(reply.get('error')))
     return {'session': args.session, 'turn': turn}
 
 
-def message(entry):
-    if entry.get('type') != 'assistant' or entry.get('isSidechain'):
-        return ''
+def text_of(entry):
     content = (entry.get('message') or {}).get('content') or []
     if isinstance(content, str):
         return content
     return '\n'.join(part.get('text', '') for part in content if part.get('type') == 'text')
 
 
-def settled(lines, turn):
-    """Newest main-thread message whose last line is a valid status for this turn."""
-    for line in reversed(lines):
-        try:
-            text = message(json.loads(line)).strip()
-        except ValueError:
-            continue
-        found = STATUS.match(text.splitlines()[-1].strip().strip('`')) if text else None
-        if not found:
-            continue
-        try:
-            status = json.loads(found.group(1))
-        except ValueError:
-            continue
-        if status.get('turn') == turn and status.get('state') in STATES:
-            return {'status': status, 'message': text}
-    return None
+def settled(entries, turn):
+    """The status, only if it ends the last thing said before this helper resumed the session."""
+    talk = [e for e in entries if e.get('type') in ('user', 'assistant') and not e.get('isSidechain')]
+    resumed = [i for i, e in enumerate(talk) if e['type'] == 'user' and text_of(e).strip() == RESUME]
+    if not resumed:
+        raise ValueError('unrecognized transcript format')
+    talk = [e for e in talk[:resumed[-1]] if not (e.get('isMeta') and text_of(e).startswith(HANDOVER))]
+    text = text_of(talk[-1]).strip() if talk and talk[-1]['type'] == 'assistant' else ''
+    found = STATUS.match(text.splitlines()[-1].strip().strip('`')) if text else None
+    if not found:
+        return None
+    try:
+        status = json.loads(found.group(1))
+    except ValueError:
+        return None
+    if status.get('turn') != turn or status.get('state') not in STATES:
+        return None
+    return {'status': status, 'message': text}
 
 
 def read(args):
@@ -149,17 +171,21 @@ def read(args):
     with tempfile.TemporaryDirectory(prefix='kstack-session-') as tmp:
         # Resuming a session checks out its branch, so never do it in the caller's checkout.
         clone = Path(tmp).resolve() / 'repo'
-        subprocess.run(['git', 'clone', '--quiet', origin.stdout.strip(), str(clone)], check=True)
+        try:
+            subprocess.run(['git', 'clone', '--quiet', origin.stdout.strip(), str(clone)], check=True,
+                           stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=args.timeout)
+        except subprocess.SubprocessError:  # Its text holds the URL, which may hold a credential.
+            raise ValueError('cannot clone origin')
         folder = projects / re.sub(r'[^A-Za-z0-9]', '-', str(clone))
         try:
-            result = subprocess.run(['claude', '--teleport', args.session, '--model', args.model, '--tools', '',
-                                     '-p', 'Reply with only: ok', '--output-format', 'json'],
-                                    cwd=clone, stdin=subprocess.DEVNULL, capture_output=True,
-                                    text=True, timeout=args.timeout)
+            # No tools and no project settings: repository hooks must not run on this machine.
+            code, out, err = run_claude(['--teleport', args.session, '--model', args.model, '--tools', '',
+                                         '--setting-sources', 'user', '-p', RESUME, '--output-format', 'json'],
+                                        args.timeout, clone)
             transcripts = list(folder.glob('*.jsonl'))
-            if result.returncode or len(transcripts) != 1:
-                raise ValueError('cannot read session: ' + (result.stderr or result.stdout)[-400:])
-            return settled(transcripts[0].read_text().splitlines(), args.turn)
+            if code or len(transcripts) != 1:
+                raise ValueError('cannot read session: ' + (err or out)[-400:])
+            return settled([json.loads(line) for line in transcripts[0].read_text().splitlines()], args.turn)
         finally:
             shutil.rmtree(str(folder), ignore_errors=True)
 
@@ -204,5 +230,16 @@ def main():
         return 1
 
 
+INTERRUPTS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+def interrupt(signum, frame):
+    for sig in INTERRUPTS:
+        signal.signal(sig, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
 if __name__ == '__main__':
+    for sig in INTERRUPTS:
+        signal.signal(sig, interrupt)
     raise SystemExit(main())
