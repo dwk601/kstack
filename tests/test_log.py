@@ -120,10 +120,8 @@ class LogTests(unittest.TestCase):
         self.assertEqual([r["event"] for r in records],
                          ["start", "agent", "agent", "agent", "decision", "owner", "author",
                           "approve", "test", "test"])
-        self.assertEqual({r["job"] for r in records}, {"job"})
-        self.assertEqual({r["v"] for r in records}, {1})
         approval, local = records[7], records[-1]
-        self.assertEqual((approval["prs"], approval["source"]), ([1, 2], "chat"))
+        self.assertEqual(approval["prs"], [1, 2])
         self.assertIsNone(local["pr"])
 
     def test_log_concurrent_appends_are_complete_and_serialized(self):
@@ -173,10 +171,9 @@ class LogTests(unittest.TestCase):
         duplicate_key = line()[:-2] + b',"result":"FAIL"}\n'
         nested = b"[" * 100000 + b"\n"
         written = (b"not json\n", duplicate_key, nested, good.splitlines()[0] + b"\n")
-        for tail in (b'{"v":1,"event":"te', good.splitlines()[-1], b"\n", b"[]\n", b"\xff\n",
-                     line(v=True), line(v=2), line(job="other"), line(event="unknown"), line(pr=True),
-                     line(pr="1"), line(head="abc"), line(testers="tester"), line(extra=1),
-                     line(at="yesterday"), *written):
+        for tail in (b'{"event":"te', good.splitlines()[-1], b"\n", b"[]\n", b"\xff\n",
+                     line(event="unknown"), line(pr=True), line(pr="1"), line(head="abc"),
+                     line(testers="tester"), line(extra=1), *written):
             with self.subTest(tail=tail[:40]):
                 self.path.write_bytes(good + tail)
                 self.refused("show", "job")

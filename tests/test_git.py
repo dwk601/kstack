@@ -1095,8 +1095,7 @@ save()
         self.verdict()
         # A forged or pre-existing second owner of the same repo PR.
         other = self.log_dir() / "other.jsonl"
-        other.write_text((self.log_dir() / "job.jsonl").read_text()
-                         .replace('"job":"job"', '"job":"other"').replace('"repo":"o/r"', '"repo":"O/R"'))
+        other.write_text((self.log_dir() / "job.jsonl").read_text().replace('"repo":"o/r"', '"repo":"O/R"'))
         for job in ("job", "other"):
             with self.subTest(job=job):
                 self.refused("another job", job=job)

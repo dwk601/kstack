@@ -15,14 +15,13 @@ import time
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.\.?$)[A-Za-z0-9._-]+")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-AT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 RESULTS = ("PASS", "FAIL", "BLOCKED")
 ROLES = ("planner", "plan_critic", "workers", "reviewer", "verifiers")  # as in kstack-models
 TESTER_ROLES = ("reviewer", "verifiers")
 LOCK_WAIT = 10  # seconds; merge uses its own deadline
-FIELDS = {
+FIELDS = {  # record keys besides event and at; also each command's flags
     "start": "lead repo", "agent": "id parent role task", "decision": "by text",
-    "owner": "pr agent", "author": "pr agent", "approve": "by prs source",
+    "owner": "pr agent", "author": "pr agent", "approve": "by prs",
     "test": "pr head base_ref base_sha testers result evidence",
 }
 
@@ -53,15 +52,12 @@ def unique(values, valid):
             and len(set(values)) == len(values))
 
 
-def apply(state, record, job):
+def apply(state, record):
     """Validate one record against the history so far, then fold it into state."""
     require(isinstance(record, dict), "record must be an object")
     event = record.get("event")
     require(isinstance(event, str) and event in FIELDS, "unknown event")
-    require(set(record) == set("v event at job".split() + FIELDS[event].split()), "wrong fields for " + event)
-    require(type(record["v"]) is int and record["v"] == 1, "unsupported version")
-    require(record["job"] == job, "job mismatch")
-    require(matches(AT, record["at"]), "invalid timestamp")
+    require(set(record) == {"event", "at", *FIELDS[event].split()}, "wrong fields for " + event)
     require((event == "start") == (not state), "exactly one start record, first")
     known = lambda value: isinstance(value, str) and value in state["agents"]
     if event == "start":
@@ -88,7 +84,7 @@ def apply(state, record, job):
         state["authors"].setdefault(pr, set()).add(agent)
     elif event == "approve":
         require(record["by"] == state["lead"], "only the lead records approval")
-        require(record["source"] == "chat" and unique(record["prs"], number), "invalid approval")
+        require(unique(record["prs"], number), "invalid approval")
         require(not state["approved"].intersection(record["prs"]), "PR already approved")
         state["approved"].update(record["prs"])
     else:
@@ -107,11 +103,12 @@ def apply(state, record, job):
 
 
 def no_duplicates(pairs):
-    require(len(dict(pairs)) == len(pairs), "duplicate key")
-    return dict(pairs)
+    record = dict(pairs)
+    require(len(record) == len(pairs), "duplicate key")
+    return record
 
 
-def replay(data, job):
+def replay(data):
     require(data.endswith(b"\n"), "empty or unterminated log")
     state, records = {}, []
     for line in data[:-1].split(b"\n"):
@@ -119,7 +116,7 @@ def replay(data, job):
             record = json.loads(line.decode(), object_pairs_hook=no_duplicates)
         except (ValueError, RecursionError):
             raise LogError("log: malformed record")
-        apply(state, record, job)
+        apply(state, record)
         records.append(record)
     return state, records
 
@@ -127,15 +124,6 @@ def replay(data, job):
 def log_path(job):
     require(matches(NAME, job), "invalid job name")
     return Path.home() / ".local/state/kstack" / (job + ".jsonl")
-
-
-def open_log(path, flags):
-    require(not path.parent.is_symlink(), "symlinked log directory")
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise LogError("log: not a regular file")
-    return fd
 
 
 def lock(fd, mode, deadline=None):
@@ -160,16 +148,26 @@ def directory_locked(job, deadline=None):
 
 
 @contextlib.contextmanager
-def locked(job, exclusive=True, write=False, deadline=None):
-    """Yield (fd, state, records) of a validated log while holding its lock."""
-    fd = open_log(log_path(job), os.O_RDWR | os.O_APPEND if write else os.O_RDONLY)
+def job_file(path, flags, mode, deadline=None):
+    """Open a regular file without following links, lock it and always close it."""
+    require(not path.parent.is_symlink(), "symlinked log directory")
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
-        lock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH, deadline)
-        with os.fdopen(os.dup(fd), "rb") as stream:
-            data = stream.read()
-        yield (fd, *replay(data, job))
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "not a regular file")
+        lock(fd, mode, deadline)
+        yield fd
     finally:
         os.close(fd)
+
+
+@contextlib.contextmanager
+def locked(job, exclusive=True, write=False, deadline=None):
+    """Yield (fd, state, records) of a validated log while holding its lock."""
+    flags = os.O_RDWR | os.O_APPEND if write else os.O_RDONLY
+    with job_file(log_path(job), flags, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH, deadline) as fd:
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            data = stream.read()
+        yield (fd, *replay(data))
 
 
 def other_owner(job, repo, pr, deadline=None):
@@ -197,32 +195,28 @@ def write(fd, record):
     os.fsync(fd)
 
 
-def record_for(event, job, **fields):
-    return dict(v=1, event=event, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), job=job, **fields)
+def record_for(event, **fields):
+    return dict(event=event, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **fields)
 
 
 def start(job, lead, repo):
     path = log_path(job)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    record = record_for("start", job, lead=lead, repo=repo)
-    apply({}, record, job)
+    record = record_for("start", lead=lead, repo=repo)
+    apply({}, record)
     require(not path.parent.is_symlink(), "symlinked log directory")
     path.parent.chmod(0o700)
-    fd = open_log(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-    try:
-        lock(fd, fcntl.LOCK_EX)
+    with job_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, fcntl.LOCK_EX) as fd:
         os.fchmod(fd, 0o600)
         write(fd, record)
-    finally:
-        os.close(fd)
 
 
 def append(event, job, **fields):
     deadline = time.monotonic() + LOCK_WAIT
     guard = directory_locked(job, deadline) if event == "owner" else contextlib.nullcontext()
     with guard, locked(job, write=True, deadline=deadline) as (fd, state, _):
-        record = record_for(event, job, **fields)
-        apply(state, record, job)
+        record = record_for(event, **fields)
+        apply(state, record)
         if event == "owner" and state["repo"]:
             other = other_owner(job, state["repo"], fields["pr"], deadline)
             require(not other, "job %s already owns this PR; resume that log" % other)
@@ -232,24 +226,20 @@ def append(event, job, **fields):
 def build_parser():
     parser = argparse.ArgumentParser(prog="kstack-log", description=__doc__)
     commands = parser.add_subparsers(dest="cmd", required=True)
-    specifications = {
-        "start": "lead [repo]", "agent": "id parent role task", "decision": "by text",
-        "owner": "pr agent", "author": "pr agent", "approve": "by pr+",
-        "test": "[pr] head base-ref base-sha tester+ result evidence", "show": "",
-    }
-    for name, flags in specifications.items():
-        sub = commands.add_parser(name)
+    for event, fields in FIELDS.items():
+        sub = commands.add_parser(event)
         sub.add_argument("job")
-        for spec in flags.split():
-            flag = spec.strip("[]+")
-            options = dict(required=not spec.startswith("["))
+        for field in fields.split():
+            options = dict(dest=field, required=field != "repo" and (event, field) != ("test", "pr"))
+            flag = field.replace("_", "-")
+            if field in ("prs", "testers"):  # repeated singular flag
+                flag, options["action"] = flag[:-1], "append"
             if flag == "pr":
                 options["type"] = int
-            if spec.endswith("+"):
-                options.update(action="append", dest=flag + "s")
-            if flag == "result":
+            if field == "result":
                 options["choices"] = RESULTS
             sub.add_argument("--" + flag, **options)
+    commands.add_parser("show").add_argument("job")
     return parser
 
 
@@ -265,8 +255,6 @@ def main(argv=None):
             for record in records:  # unlocked: a stalled reader must not block writers
                 print(json.dumps(record, separators=(",", ":")))
         else:
-            if command == "approve":
-                args["source"] = "chat"
             append(command, job, **args)
     except (LogError, OSError) as exc:
         print("kstack-log: %s" % exc, file=sys.stderr)
