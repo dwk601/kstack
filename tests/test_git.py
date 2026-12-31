@@ -1282,6 +1282,68 @@ save()
             first.kill()
             first.communicate()
 
+    def test_merge_rejects_when_sibling_listing_fails(self):
+        self.fake_gh()
+        self.start_job()
+        self.verdict()
+
+        def failing(real):
+            def call(path=".", *args, **kwargs):
+                if not isinstance(path, int) and Path(path) == self.log_dir():
+                    raise PermissionError("injected listing failure")
+                return real(path, *args, **kwargs)
+            return call
+
+        with mock.patch.object(os, "scandir", failing(os.scandir)), \
+                mock.patch.object(os, "listdir", failing(os.listdir)), \
+                self.sandbox(), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = kg.main(self.merge_args())
+        calls = json.loads(self.gh_state.read_text())["calls"]
+        self.assertEqual([c for c in calls if c[:2] == ["pr", "merge"]], [], "merge was submitted")
+        self.assertEqual(code, 2, out.getvalue())
+        self.assertIn("injected listing failure", out.getvalue())
+
+    def test_merge_stalled_stdout_does_not_hold_the_directory_lock(self):
+        self.fake_gh()
+        self.start_job()
+        self.verdict()
+        reader, writer = os.pipe()
+        os.set_blocking(writer, False)
+        filled = 0
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                filled += os.write(writer, b"x" * 4096)
+        os.set_blocking(writer, True)
+        process = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), *self.merge_args()], cwd=self.repo,
+            env=dict(self.env, PYTHONUNBUFFERED="1"), stdout=writer, stderr=subprocess.DEVNULL)
+        os.close(writer)
+        lock = os.open(self.log_dir(), os.O_RDONLY)
+        stream = os.fdopen(reader, "rb")
+        try:
+            deadline = time.monotonic() + 10
+            while json.loads(self.gh_state.read_text())["state"] != "MERGED":
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline, "directory lock held while printing")
+                    time.sleep(0.05)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            self.assertIsNone(process.poll(), "merge should be stalled on stdout")
+            output = stream.read()[filled:].decode()
+            self.assertEqual(process.wait(timeout=10), 0, output)
+            self.assertEqual(output.splitlines(), ["merge " + self.base,
+                                                   "kstack-git merge-pr done " + self.base])
+        finally:
+            process.kill()
+            process.wait()
+            stream.close()
+            os.close(lock)
+
     def test_log_local_test_cannot_authorize_pr(self):
         self.fake_gh()
         self.start_job()
@@ -1412,6 +1474,7 @@ save()
         unmerged = self.commit("unmerged", "not on remote")
         self.fake_gh(merge=unmerged)
         self.merge_cli(outcome="error", contains="merge SHA not on fetched base")
+        self.assertIn("merge " + unmerged, self.last_stdout.splitlines())
         self.fake_gh(head=unmerged)
         self.passed(unmerged)
         self.merge_cli(head=unmerged, outcome="error", contains="verified head not on fetched base")

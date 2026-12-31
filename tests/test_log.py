@@ -222,11 +222,51 @@ class LogTests(unittest.TestCase):
             stalled.kill()
             stalled.communicate()
 
-    def test_log_lock_wait_is_bounded(self):
-        self.start()
+    def load(self):
         loader = importlib.machinery.SourceFileLoader("kstack_log_wait", str(SCRIPT))
         module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(module)
+        return module
+
+    def test_log_owner_refused_when_sibling_listing_fails(self):
+        self.start()
+        self.log(*self.agent("owner"))
+        before, module = self.path.read_bytes(), self.load()
+
+        def failing(real):
+            def call(path=".", *args, **kwargs):
+                if not isinstance(path, int) and Path(path) == self.path.parent:
+                    raise PermissionError("injected listing failure")
+                return real(path, *args, **kwargs)
+            return call
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                mock.patch.object(os, "scandir", failing(os.scandir)), \
+                mock.patch.object(os, "listdir", failing(os.listdir)), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code = module.main(["owner", "job", "--pr", "1", "--agent", "owner"])
+        self.assertEqual((code, self.path.read_bytes()), (2, before))
+        self.assertIn("injected listing failure", err.getvalue())
+
+    def test_log_owner_assignment_takes_the_directory_lock(self):
+        self.start()
+        self.log(*self.agent("owner"))
+        before, module = self.path.read_bytes(), self.load()
+        module.LOCK_WAIT = 0.2
+        fd = os.open(self.path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                code = module.main(["owner", "job", "--pr", "1", "--agent", "owner"])
+        finally:
+            os.close(fd)
+        self.assertEqual((code, self.path.read_bytes()), (2, before))
+        self.assertIn("timeout", err.getvalue())
+
+    def test_log_lock_wait_is_bounded(self):
+        self.start()
+        module = self.load()
         self.assertLessEqual(getattr(module, "LOCK_WAIT", float("inf")), 30)
         module.LOCK_WAIT = 0.2
         with self.path.open() as held, mock.patch.dict(os.environ, {"HOME": str(self.home)}):

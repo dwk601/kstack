@@ -378,9 +378,16 @@ def merge_pr(args):
         # Held until the merge is API-confirmed or we exit: one pending merge at a time.
         with log["directory_locked"](args.job, deadline):
             repo, base = submit_merge(log, args, expected, deadline, remaining)
-            return confirm_merge(args, expected, repo, base, remaining)
+            merge = confirm_merge(args, expected, repo, base, remaining)
     except log["LogError"] as exc:
         raise Failure(str(exc))
+    print("merge " + merge)  # unlocked: stalled stdout must not block other merges
+    base_ref = fetch(args.remote, base)
+    if not ancestor(merge, base_ref):
+        raise Failure("merge SHA not on fetched base")
+    if args.method == "merge" and not ancestor(expected, base_ref):
+        raise Failure("verified head not on fetched base")
+    return "done", merge
 
 
 def confirm_merge(args, expected, repo, base, remaining):
@@ -396,14 +403,7 @@ def confirm_merge(args, expected, repo, base, remaining):
             raise Failure("PR closed without merge")
         time.sleep(min(delay, remaining()))
         delay = min(delay * 2, 5)
-    merge = oid((pr.get("mergeCommit") or {}).get("oid", ""))
-    print("merge " + merge)
-    base_ref = fetch(args.remote, base)
-    if not ancestor(merge, base_ref):
-        raise Failure("merge SHA not on fetched base")
-    if args.method == "merge" and not ancestor(expected, base_ref):
-        raise Failure("verified head not on fetched base")
-    return "done", merge
+    return oid((pr.get("mergeCommit") or {}).get("oid", ""))
 
 
 def no_escape(path):

@@ -31,6 +31,7 @@ RULES = {
         '| separate lead-dispatched testers per PR |',
         '| Large/unusual | measurable done; build the check first; order by risk and dependencies |',
         'Missing lane: BLOCKED',
+        'parallelize only independent ones', 'prove each piece before dependents',
         'riskiest ready piece first', 'record baseline failures',
         'post-rebase tip, evidence and integration SHA',
         'Account for started agents, tasks and repairs before freeze',

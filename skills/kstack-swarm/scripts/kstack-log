@@ -174,7 +174,12 @@ def locked(job, exclusive=True, write=False, deadline=None):
 
 def other_owner(job, repo, pr, deadline=None):
     """Another job owning repo#pr, or None. Any unreadable sibling log fails closed."""
-    for path in sorted(log_path(job).parent.glob("*.jsonl")):
+    directory = log_path(job).parent
+    try:
+        names = os.listdir(directory)  # glob would hide listing errors and fail open
+    except OSError as exc:
+        raise LogError("log: cannot list sibling logs: %s" % exc)
+    for path in sorted(directory / name for name in names if name.endswith(".jsonl")):
         if path.stem == job:
             continue
         try:
