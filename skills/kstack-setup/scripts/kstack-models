@@ -75,10 +75,10 @@ def harness_problems(name, spec):
     out = ["%s: '%s' is no longer supported; remove it" % (label, k) if k == "models"
            else "%s: unknown key %s" % (label, k) for k in sorted(set(spec) - set(KEYS))]
     out += ["%s: %s must be a list of strings starting with an executable" % (label, k)
-            for k in ("command", "oneshot") if (k == "command" or k in spec) and not argv_template(spec.get(k))]
+            for k in ("command", "oneshot") if (k == "command" or spec.get(k) is not None) and not argv_template(spec.get(k))]
     if "kind" in spec and not (isinstance(spec["kind"], str) and spec["kind"]):
         out.append(label + ": kind must be a non-empty string")
-    if "efforts" in spec and not (strings(spec["efforts"]) and all(spec["efforts"])):
+    if spec.get("efforts") is not None and not (strings(spec["efforts"]) and all(spec["efforts"])):
         out.append(label + ": efforts must be a list of non-empty strings")
     return out
 
@@ -99,9 +99,13 @@ def problems(cfg):
         inline = [k for k in INLINE if k in p]
         if inline:
             bad("%s not allowed in a preset; move to harnesses.<name> and set cli to that name" % "/".join(inline))
+        if "efforts" in p:
+            bad("efforts not allowed in a preset; move to harnesses.<name>.efforts")
+        if "models" in p:
+            bad("'models' is no longer supported; remove it")
         if not isinstance(cli, str) or not cli:
             bad("cli must name a harness")
-        elif cli not in harnesses:
+        elif cli not in harnesses and not inline:
             bad("undefined harness '%s'; define harnesses.%s" % (cli, cli))
         spec = section(harnesses, cli) if isinstance(cli, str) else {}
         if not isinstance(p.get("model"), str) or not p.get("model"):

@@ -19,6 +19,7 @@ pr = json.loads(path.read_text())
 if sys.argv[1:3] == ["pr", "merge"]:
     pr["merges"].append(sys.argv[3:])
     pr["state"] = "OPEN" if pr["hold"] else "MERGED"
+    pr.update(pr["after"])  # what the confirmation poll sees
     path.with_suffix(".tmp").write_text(json.dumps(pr))
     path.with_suffix(".tmp").replace(path)
     sys.exit()
@@ -98,14 +99,15 @@ class Sandbox(unittest.TestCase):
         if job == "job":
             self.log("owner", job, "--pr", 7, "--agent", "owner")
 
-    def verdict(self, result="PASS", tester="tester", pr=7):
+    def verdict(self, result="PASS", testers=("tester",), pr=7):
         self.log("test", "job", *(("--pr", pr) if pr else ()), "--head", self.base,
-                 "--base-ref", "main", "--base-sha", self.base, "--tester", tester,
+                 "--base-ref", "main", "--base-sha", self.base,
+                 *[arg for tester in testers for arg in ("--tester", tester)],
                  "--result", result, "--evidence", "checks")
 
     def gh(self, **changes):
         state = dict(state="OPEN", head=self.base, base="main", tip=self.base,
-                     merge=self.base, hold=False, merges=[])
+                     merge=self.base, hold=False, merges=[], after={})
         Path(self.env["FAKE_GH"]).write_text(json.dumps({**state, **changes}))
 
     def merges(self):
@@ -142,9 +144,12 @@ class Sandbox(unittest.TestCase):
         # The named approval does not cover another PR; standing user permission does.
         self.gh()
         self.log("owner", "job", "--pr", 8, "--agent", "owner")
-        self.verdict(pr=8)
+        self.refused("permission", pr=8)
+        Path(self.env["KSTACK_CONFIG"]).write_text('{"finish": {"allow_merge": 1}}')
         self.refused("permission", pr=8)
         self.allow_merge()
+        self.refused("PASS", pr=8)  # only PR 7 has a PASS
+        self.verdict(pr=8)
         self.script(*self.merge_args(pr=8))
 
     def test_current_independent_pass(self):
@@ -172,9 +177,20 @@ class Sandbox(unittest.TestCase):
         self.agent("writer-child", "writer", "reviewer")
         self.log("author", "job", "--pr", 7, "--agent", "writer")
         for tester in ("child", "writer", "writer-child"):
-            self.verdict(tester=tester)
+            self.verdict(testers=(tester,))
             self.refused("independent")
+        self.verdict(testers=("tester", "child"))
+        self.refused("independent")
+        self.agent("late", role="reviewer")
+        self.verdict(testers=("late",))
+        self.log("author", "job", "--pr", 7, "--agent", "late")
+        self.refused("independent")
         self.verdict()
+        for change, reason in ((dict(merge=other), "not on fetched base"),
+                               (dict(after=dict(head=other)), "head/base changed")):
+            self.gh(**change)
+            self.script(*self.merge_args(), code=2, reason=reason)
+        self.gh()
         self.script(*self.merge_args())
 
     def test_serial_merge(self):
@@ -239,8 +255,14 @@ class Sandbox(unittest.TestCase):
         self.assertIn(tip, self.git("ls-remote", "origin", "refs/heads/worker"))
         self.kept("tip changed", *local, self.base)
         self.kept("unmerged", *local, tip)
-        self.gh(head=tip)
-        self.kept("mapping unproven", *local, tip, "--pr", 7)
+        merged = dict(state="MERGED", head=tip)
+        for mapping, via, reason in (
+                (dict(head=tip), (), "mapping unproven"),  # still open
+                (dict(merged, head=self.base), (), "mapping unproven"),
+                (dict(merged, merge=tip), (), "mapping unproven"),  # merge SHA not on base
+                (dict(merged, head=self.base), ("--via-head", self.base), "not an ancestor")):
+            self.gh(**mapping)
+            self.kept(reason, *local, tip, "--pr", 7, *via)
         self.assertEqual(self.git("rev-parse", "worker"), tip)
         self.git("merge", "--ff-only", "worker")
         self.git("push", "origin", "main")
@@ -258,6 +280,10 @@ class Sandbox(unittest.TestCase):
         self.script(*local, tip, "--config-digest", digest)
         self.assertEqual(self.git("branch", "--list", "worker"), "")
         self.assertNotIn("branch.worker", self.git("config", "--local", "--list"))
+        self.git("symbolic-ref", "refs/heads/alias", "refs/heads/main")
+        self.kept("symbolic ref", "delete-local-branch", "--branch", "alias",
+                  "--expect", tip, "--base", "origin/main")
+        self.assertEqual(self.git("rev-parse", "main"), tip)
         self.script(*remote, tip)
         self.assertEqual(self.git("ls-remote", "origin", "refs/heads/worker"), "")
 
@@ -275,6 +301,9 @@ class Sandbox(unittest.TestCase):
         self.kept("locked worktree", *remove, self.base)
         self.assertTrue(path.exists())
         self.git("worktree", "unlock", path)
+        (self.root / "alias").symlink_to(path)
+        self.kept("not a registered", "remove-worktree", "--path", self.root / "alias")
+        self.assertTrue(path.exists())
         self.script(*remove, self.base)
         self.assertFalse(path.exists())
         self.git("worktree", "add", "-b", "busy", path, self.base)
@@ -299,6 +328,11 @@ class Sandbox(unittest.TestCase):
         self.kept("not strictly contained", *delete(outside))
         (scratch / "link").symlink_to(outside)
         self.kept("symlink", *delete(scratch / "link"))
+        (self.root / "alias").symlink_to(scratch)
+        self.kept("symlink owned root", *delete(self.root / "alias/note", self.root / "alias"))
+        (scratch / "hop").symlink_to(self.root)
+        digest = self.script("scratch-digest", "--path", outside)
+        self.kept("changed directory", *delete(scratch / "hop/outside"))
         digest = self.script("scratch-digest", "--path", self.repo / "product.md")
         self.kept("tracked", *delete(self.repo / "product.md", self.repo))
         for survivor in (note, outside, scratch / "link", self.repo / "product.md"):

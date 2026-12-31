@@ -12,15 +12,16 @@ ARGS = Namespace(command="status", deadline=None, expect_head=HEAD,
 BUILD = dict(__typename="CheckRun", name="build", status="COMPLETED", conclusion="SUCCESS")
 
 
-def page(checks=(BUILD,), threads=(), more=False, head=HEAD, tip=TIP, queue=None):
+def page(checks=(BUILD,), threads=(), more=False, head=HEAD, tip=TIP, reviews=(), **fields):
     def connection(nodes, more=False):
         return dict(nodes=list(nodes), pageInfo=dict(hasNextPage=more, endCursor="next"))
 
     commit = dict(oid=head, statusCheckRollup=dict(contexts=connection(checks)))
     pr = dict(state="OPEN", isDraft=False, headRefOid=head, baseRefName="main",
               baseRef=dict(target=dict(oid=tip)), mergeable="MERGEABLE", mergeStateStatus="CLEAN",
-              reviewDecision=None, mergeQueueEntry=queue, commits=dict(nodes=[dict(commit=commit)]),
-              reviewThreads=connection(threads, more), latestOpinionatedReviews=connection([]))
+              reviewDecision=None, mergeQueueEntry=None, commits=dict(nodes=[dict(commit=commit)]),
+              reviewThreads=connection(threads, more), latestOpinionatedReviews=connection(reviews))
+    pr.update(fields)
     return dict(data=dict(repository=dict(pullRequest=pr)))
 
 
@@ -34,7 +35,14 @@ class Watch(unittest.TestCase):
                 ("FAILING", [page(checks=[dict(BUILD, conclusion="FAILURE")])]),
                 ("FAILING", [page(checks=[dict(BUILD, name="lint")])]),  # build is missing
                 ("FAILING", [page(threads=[dict(isResolved=True)], more=True), page(threads=unresolved)]),
-                ("PENDING", [page(queue=dict(id="q"))]),
+                ("PENDING", [page(mergeQueueEntry=dict(id="q"))]),
+                ("PENDING", [page(reviewDecision="REVIEW_REQUIRED")]),
+                ("PENDING", [page(checks=[dict(BUILD, status="IN_PROGRESS", conclusion=None)])]),
+                ("FAILING", [page(reviewDecision="CHANGES_REQUESTED")]),
+                ("FAILING", [page(reviews=[dict(state="CHANGES_REQUESTED")])]),
+                ("FAILING", [page(isDraft=True)]),
+                ("CHANGED", [page(mergeStateStatus="BEHIND")]),
+                ("CLOSED", [page(state="CLOSED")]),
                 ("UNKNOWN", [dict(page(), errors=["partial"])])):
             result = watch(ARGS, clock=lambda: 0, read=lambda *_: pages.pop(0))
             self.assertEqual(result["decision"], expected, result)
