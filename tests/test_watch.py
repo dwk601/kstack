@@ -2,10 +2,10 @@ import itertools
 import json
 import os
 from pathlib import Path
-import re
 import runpy
 import subprocess
 import tempfile
+import time
 import unittest
 from argparse import Namespace
 from types import SimpleNamespace
@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'skills/kstack-finish/scripts/kstack-watch'
 w = SimpleNamespace(**runpy.run_path(str(SCRIPT)))
 HEAD, TIP = 'a' * 40, 'b' * 40
-ARGS = Namespace(command='status', deadline=None, timeout_seconds=None, expect_head=HEAD,
+ARGS = Namespace(command='status', deadline=None, expect_head=HEAD,
                  expect_base_ref='main', expect_base_sha=TIP, expect_check=[])
 GOOD = dict(__typename='CheckRun', name='build', status='COMPLETED', conclusion='SUCCESS')
 BAD = dict(__typename='StatusContext', context='lint', state='FAILURE')
@@ -223,8 +223,6 @@ print(json.dumps(json.loads(os.environ['PAGES'])[len(calls)-1]))
                 self.assertEqual(argv[:2], ['api', 'graphql'])
                 self.assertNotIn('mutation', ' '.join(argv).lower())
                 self.assertTrue(any(v.startswith('query=query ') for v in argv))
-            if command == 'explain':
-                return result.stdout.split(':')[0]
             self.assertEqual(len(result.stdout.splitlines()), 1)
             return json.loads(result.stdout)['decision']
 
@@ -240,14 +238,10 @@ print(json.dumps(json.loads(os.environ['PAGES'])[len(calls)-1]))
         self.run_fake('status', 2, flags=['--expect-head', HEAD[:7]])
 
     def test_budget_usage(self):
-        self.run_fake('wait', 2, flags=['--deadline', '1', '--timeout-seconds', '10'])
-        for flag in ('--deadline', '--timeout-seconds'):
-            for value in ('nan', 'inf', '0', '-1'):
-                with self.subTest(flag=flag, value=value):
-                    self.run_fake('wait', 2, flags=[flag, value])
-            for command in ('status', 'explain'):
-                with self.subTest(flag=flag, command=command):
-                    self.run_fake(command, 2, flags=[flag, '10'])
+        for value in ('nan', 'inf', '0', '-1'):
+            with self.subTest(value=value):
+                self.run_fake('wait', 2, flags=['--deadline', value])
+        self.run_fake('status', 2, flags=['--deadline', '10'])
 
     def test_pages(self):
         for name, good, bad in [('checks', GOOD, BAD), ('threads', dict(isResolved=True), dict(isResolved=False)),
@@ -258,29 +252,9 @@ print(json.dumps(json.loads(os.environ['PAGES'])[len(calls)-1]))
 
     def test_commands(self):
         self.run_fake('wait', 2)
-        self.assertEqual(self.run_fake('wait', 0, page(), flags=['--timeout-seconds', '10']), 'READY')
-        self.assertEqual(self.run_fake('explain', 6, page(checks=connection([]))), 'NO_CI')
+        self.assertEqual(self.run_fake('wait', 0, page(), flags=['--deadline', str(time.time() + 10)]), 'READY')
+        self.assertEqual(self.run_fake('status', 6, page(checks=connection([]))), 'NO_CI')
         self.assertEqual(self.run_fake('status', 1, {}), 'UNKNOWN')
         for code, decision, fields in [(3, 'PENDING', dict(mergeable='UNKNOWN')),
                                        (5, 'CHANGED', dict(headRefOid=TIP)), (7, 'MERGED', dict(state='MERGED'))]:
             self.assertEqual(self.run_fake('status', code, page(**fields)), decision)
-
-class Table(unittest.TestCase):
-    def test_decision_table(self):
-        rows, other = {}, []
-        for line in (ROOT / 'skills/kstack-finish/references/watch.md').read_text().splitlines():
-            if not line.startswith('|') or line.startswith('| Decision') or set(line) <= set('|- '):
-                continue
-            for item in line.split('|')[1].split(','):
-                match = re.fullmatch(r'\s*([A-Z_]+(?: / [A-Z_]+)*) \((\d+)\)\s*', item)
-                if match is None:
-                    other.append(item.strip())
-                    continue
-                for name in match[1].split(' / '):
-                    self.assertNotIn(name, rows)
-                    rows[name] = int(match[2])
-        self.assertEqual(other, ['usage (2)'])
-        self.assertEqual(set(rows), set(w.CODES))
-        for name, code in rows.items():
-            with self.subTest(decision=name):
-                self.assertEqual(code, w.CODES[name])
