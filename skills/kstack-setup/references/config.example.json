@@ -1,54 +1,27 @@
 {
   "harnesses": {
-    "opencode": {
-      "command": [
-        "opencode",
-        "--model",
-        "{model}"
-      ],
-      "oneshot": [
-        "opencode",
-        "run",
-        "--model",
-        "{model}"
-      ],
-      "models": [
-        "opencode",
-        "models"
-      ],
-      "kind": "opencode"
+    "agent-a": {
+      "command": ["AGENT_A", "--model", "{model}", "--effort", "{effort}"],
+      "oneshot": ["AGENT_A", "run", "--model", "{model}", "--effort", "{effort}"],
+      "kind": "HERDR_KIND"
+    },
+    "agent-b": {
+      "command": ["AGENT_B", "--model", "{model}"],
+      "oneshot": ["AGENT_B", "-p", "--model", "{model}"]
     }
   },
   "models": {
-    "deep": {
-      "cli": "codex",
-      "model": "CODEX_MODEL_ID",
-      "effort": "high"
-    },
-    "critic": {
-      "cli": "pi",
-      "model": "PROVIDER/CRITIC_MODEL_ID",
-      "effort": "high"
-    },
-    "builder": {
-      "cli": "pi",
-      "model": "PROVIDER/WORKER_MODEL_ID",
-      "effort": "high"
-    },
-    "checker": {
-      "cli": "opencode",
-      "model": "PROVIDER/REVIEWER_MODEL_ID"
-    }
+    "deep": {"cli": "agent-a", "model": "PLANNER_MODEL_ID", "effort": "high"},
+    "critic": {"cli": "agent-a", "model": "CRITIC_MODEL_ID", "effort": "high"},
+    "builder": {"cli": "agent-a", "model": "WORKER_MODEL_ID", "effort": "high"},
+    "checker": {"cli": "agent-b", "model": "REVIEWER_MODEL_ID"}
   },
   "roles": {
     "planner": "deep",
     "plan_critic": null,
     "workers": "builder",
     "reviewer": "checker",
-    "verifiers": [
-      "critic",
-      "checker"
-    ]
+    "verifiers": ["critic", "checker"]
   },
   "finish": {
     "target": "complete",

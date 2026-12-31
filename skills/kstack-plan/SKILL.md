@@ -8,8 +8,8 @@ disable-model-invocation: true
 
 First: `../kstack/SKILL.md`.
 
-State scope/exclusions. `planner` traces code/data/state/checks. Lead plans itself only if its model equals the `planner` role model; else dispatch a registered `planner` (`../kstack/references/dispatch.md`). Never self-criticize.
+State scope/exclusions. `planner` traces code/data/state/checks. Lead plans itself only if its model equals the `planner` role model; else dispatch a registered `planner`.
 
 Each task: goal, why, owned files, dependencies, observable acceptance, check command. Couple related edits; parallelize disjoint files only. Include relevant scenarios, performance targets and properties. One task suffices if coupled.
 
-Prototype decidable choices; recommend from evidence. `plan_critic` disabled (`kstack-models show`): skip critique; say so. Else multi-task/risky/unfamiliar plans: fresh `plan_critic` reviews (`../kstack-review/SKILL.md`, plan); revise/recheck until PASS or no new findings. Else skip; say so. Resolve facts from code; ask only untestable preference/product questions. Plan in chat; close only own agents.
+Prototype decidable choices; recommend from evidence. `plan_critic` disabled (`kstack-models show`): skip critique; say so. Else multi-task/risky/unfamiliar plans: fresh `plan_critic` reviews (`../kstack-review/SKILL.md`, plan); revise, rechecking only changed findings, within the assigned budget; report findings still unresolved at its end. Else skip; say so. Resolve facts from code; ask only untestable preference/product questions.

@@ -14,7 +14,7 @@ PRIVATE = {os.path.realpath(p) for p in (
 
 
 def discover():
-    candidates = {HOME / '.agents/skills', HOME / '.pi/agent/skills', *HOME.glob('.*/skills'),
+    candidates = {HOME / '.agents/skills', *HOME.glob('.*/skills'), *HOME.glob('.*/agent/skills'),
                   *CONFIG.glob('*/skills')}
     for path in sorted(candidates):
         if os.path.lexists(path / 'kstack') or any(path.glob('kstack-*')):
