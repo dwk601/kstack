@@ -417,38 +417,26 @@ class GitScriptTests(unittest.TestCase):
                     self.assert_absent_ref(name)
                 self.assertEqual(self.branch_config(name), before)
 
-    def prepare_sync(self, conflict=False):
-        self.git("switch", "-c", "owned-local")
-        original = self.commit("product.md" if conflict else "local.txt", "owned local edit\n")
-        self.git("switch", "-c", "delivered", self.base)
-        delivered = self.commit("product.md" if conflict else "delivered.txt", "remote work\n")
+    def prepare_sync(self):
+        self.git("switch", "-c", "delivered")
+        delivered = self.commit("delivered.txt", "remote work\n")
         self.git("push", "origin", "HEAD:main")
-        return original, delivered
-
-    def test_sync_ignored_files_survive_ff_and_owned_rebase(self):
-        original, delivered = self.prepare_sync()
         self.git("switch", "main")
+        return delivered
+
+    def test_sync_fast_forwards_and_keeps_ignored_files(self):
+        delivered = self.prepare_sync()
         ignored = self.repo / "ignored/dependency"
         ignored.parent.mkdir()
         ignored.write_text("keep local dependency\n")
         self.cli("sync-local", "--base", "main")
         self.assertEqual(self.tip(), delivered)
         self.assertEqual(ignored.read_text(), "keep local dependency\n")
-        # Restore the old base to exercise the not-checked-out CAS path as well.
-        self.git("switch", "owned-local")
-        self.git("update-ref", "refs/heads/main", self.base, delivered)
-        self.cli("sync-local", "--base", "main", "--owned-branch", "owned-local",
-                 "--owned-expect", original)
-        self.assertEqual(self.tip("main"), delivered)
-        self.assertNotEqual(self.tip(), original)
-        self.git("merge-base", "--is-ancestor", delivered, "HEAD")
-        self.assertEqual((self.repo / "local.txt").read_text(), "owned local edit\n")
-        self.assertEqual(ignored.read_text(), "keep local dependency\n")
         self.assertIn('"status": ""', self.last_stdout)
         self.assertEqual(self.git("status", "--porcelain").stdout, "")
 
-    def test_sync_refuses_ignored_path_overwrite_by_ff_and_rebase(self):
-        original, _ = self.prepare_sync()
+    def test_sync_refuses_ignored_path_overwrite(self):
+        self.git("switch", "-c", "delivered")
         path = self.repo / "ignored/new.txt"
         path.parent.mkdir()
         path.write_text("newly tracked upstream\n")
@@ -459,72 +447,37 @@ class GitScriptTests(unittest.TestCase):
         self.git("switch", "main")
         path.parent.mkdir(exist_ok=True)
         path.write_text("unique ignored local data\n")
-        for current, head, options in (
-                ("main", self.base, ()),
-                ("owned-local", original, ("--owned-branch", "owned-local", "--owned-expect", original))):
-            with self.subTest(current=current):
-                self.git("switch", current)
-                self.cli("sync-local", "--base", "main", *options, outcome="retained", contains="overwritten")
-                self.assertEqual(self.tip(), head)
-                self.assertEqual(self.tip("main"), self.base)
-                self.assertEqual(self.tip("origin/main"), delivered)
-                self.assertEqual(path.read_text(), "unique ignored local data\n")
-                for marker in ("MERGE_HEAD", "rebase-merge", "rebase-apply"):
-                    self.assertFalse((self.repo / ".git" / marker).exists())
-
-    def test_sync_conflict_preserves_commits(self):
-        original, delivered = self.prepare_sync(conflict=True)
-        self.git("switch", "owned-local")
-        self.cli("sync-local", "--base", "main", "--owned-branch", "owned-local",
-                 "--owned-expect", original, outcome="retained", contains="commits preserved")
-        self.assertEqual(self.tip(), original)
-        self.assertEqual(self.tip("main"), delivered)
-        self.assertEqual((self.repo / "product.md").read_text(), "owned local edit\n")
-        self.assertEqual(self.git("status", "--porcelain").stdout, "")
-        self.assertFalse((self.repo / ".git/rebase-merge").exists())
-
-    def test_sync_dirty_divergent_unowned_and_stale_owned_retained(self):
-        original, delivered = self.prepare_sync()
-        self.cli("sync-local", "--base", "main", outcome="retained", contains="unowned")
-        self.git("switch", "owned-local")
-        self.cli("sync-local", "--base", "main", "--owned-branch", "owned-local",
-                 "--owned-expect", self.base, outcome="retained", contains="tip changed")
-        (self.repo / "dirty").write_text("unknown")
-        self.cli("sync-local", "--base", "main", "--owned-branch", "owned-local",
-                 "--owned-expect", original, outcome="retained", contains="dirty")
-        (self.repo / "dirty").unlink()
-        self.git("switch", "main")
-        divergence = self.commit("divergence", "do not discard")
-        self.cli("sync-local", "--base", "main", outcome="retained", contains="divergent")
-        self.assertEqual(self.tip(), divergence)
-        self.assertEqual(self.tip("owned-local"), original)
+        self.cli("sync-local", "--base", "main", outcome="retained", contains="overwritten")
+        self.assertEqual(self.tip(), self.base)
         self.assertEqual(self.tip("origin/main"), delivered)
+        self.assertEqual(path.read_text(), "unique ignored local data\n")
+        self.assertFalse((self.repo / ".git/MERGE_HEAD").exists())
 
-    def test_detached_checkout_cannot_be_owned_by_empty_branch(self):
-        original, delivered = self.prepare_sync()
-        self.git("switch", "--detach", original)
-        for owned in ("", "owned-local"):
-            self.cli("sync-local", "--base", "main", "--owned-branch", owned, "--owned-expect", original,
-                     outcome="retained", contains="unowned or detached")
-            self.assertEqual(self.tip(), original)
-            self.assertEqual(self.tip("main"), self.base)
-            self.assertEqual(self.tip("origin/main"), delivered)
-
-    def test_sync_base_associated_elsewhere_and_operation_markers(self):
-        self.git("worktree", "add", "-b", "owned-local", str(self.root / "other"), self.base)
-        self.git("switch", "--detach")
-        self.git("worktree", "add", str(self.root / "base-checkout"), "main")
-        self.git("worktree", "remove", str(self.root / "other"))
-        self.git("switch", "owned-local")
-        self.cli("sync-local", "--base", "main", "--owned-branch", "owned-local",
-                 "--owned-expect", self.base, outcome="retained", contains="base checked out")
+    def test_sync_retains_non_base_detached_dirty_divergent_and_paused_checkouts(self):
+        delivered = self.prepare_sync()
+        self.git("switch", "-c", "local-work")
+        original = self.commit("local.txt", "unrelated local work\n")
+        for switch in (("local-work",), ("--detach", original)):
+            with self.subTest(switch=switch):
+                self.git("switch", *switch)
+                self.cli("sync-local", "--base", "main", outcome="retained", contains="non-base or detached")
+                self.assertEqual((self.tip(), self.tip("main"), self.tip("local-work")),
+                                 (original, self.base, original))
+        self.git("switch", "main")
+        (self.repo / "dirty").write_text("unknown")
+        self.cli("sync-local", "--base", "main", outcome="retained", contains="dirty")
+        (self.repo / "dirty").unlink()
         marker = self.repo / ".git/REVERT_HEAD"
         marker.write_text(self.base)
-        self.cli("sync-local", "--base", "main", "--owned-branch", "owned-local",
-                 "--owned-expect", self.base, outcome="retained", contains="operation marker")
+        self.cli("sync-local", "--base", "main", outcome="retained", contains="operation marker")
         self.assertEqual(self.tip(), self.base)
         self.assertIn('"upstream":', self.last_stdout)
         self.assertIn('"status":', self.last_stdout)
+        marker.unlink()
+        divergence = self.commit("divergence", "do not discard")
+        self.cli("sync-local", "--base", "main", outcome="retained", contains="divergent")
+        self.assertEqual(self.tip(), divergence)
+        self.assertEqual(self.tip("origin/main"), delivered)
 
     def test_symbolic_local_branch_cannot_delete_its_target(self):
         self.git("symbolic-ref", "refs/heads/worker", "refs/heads/main")

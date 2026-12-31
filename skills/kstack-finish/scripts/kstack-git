@@ -603,37 +603,19 @@ def checkout_state():
 
 def sync_local(args):
     base_ref = fetch(args.remote, args.base)
-    current, head, upstream, status = checkout_state()
+    current, _, upstream, status = checkout_state()
     try:
-        entries = worktrees()
-        for entry in entries:
+        for entry in worktrees():
             idle(entry["worktree"])
         if status:
             raise Retained("dirty checkout")
-        if current != args.base and (not current or not args.owned_branch
-                                     or not args.owned_expect or current != args.owned_branch):
-            raise Retained("unowned or detached checkout")
-        if current != args.base and head != oid(args.owned_expect):
-            raise Retained("owned branch tip changed")
+        if current != args.base:
+            raise Retained("non-base or detached checkout")
         local_ref = "refs/heads/" + branch(args.base)
         old = ref_tip(local_ref)
         if old is None or not ancestor(old, base_ref):
             raise Retained("local base missing/divergent")
-        if current == args.base:
-            git_or_retain("fast-forward refused", "merge", "--ff-only", "--no-overwrite-ignore", base_ref)
-        else:
-            if any(e.get("branch") == local_ref for e in entries):
-                raise Retained("base checked out in another worktree")
-            # Rebase's reset overwrites ignored paths: probe with protected switches first.
-            git_or_retain("rebase checkout refused", "switch", "--detach", "--no-overwrite-ignore", base_ref)
-            git_or_retain("owned checkout restore refused", "switch", "--no-overwrite-ignore", current)
-            git("update-ref", local_ref, ref_tip(base_ref), old)
-            result = git("rebase", base_ref, check=False)
-            if result.returncode:
-                git("rebase", "--abort")
-                if checkout_state()[1] != head:
-                    raise Failure("rebase abort did not restore original HEAD")
-                raise Retained("rebase conflict; aborted, commits preserved")
+        git_or_retain("fast-forward refused", "merge", "--ff-only", "--no-overwrite-ignore", base_ref)
         after = checkout_state()
         if after[0] != current or after[2] != upstream or after[3] or not ancestor(base_ref, after[1]):
             raise Retained("sync readback mismatch")
@@ -673,7 +655,7 @@ def build_parser():
         merge_pr: ("job actor repo pr match-head", ""),
         scratch_digest: ("path", ""),
         delete_scratch: ("path expect root", ""),
-        sync_local: ("base", "owned-branch owned-expect"),
+        sync_local: ("base", ""),
     }
     for function, (required, optional) in specifications.items():
         name = function.__name__.replace("_", "-")
