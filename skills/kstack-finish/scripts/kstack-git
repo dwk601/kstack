@@ -224,15 +224,19 @@ def snapshot_branch_config(args):
     return "done", config_snapshot(args.branch)[0]
 
 
-def gh_view(number, fields, timeout=60, repo=None):
-    scope = ["--repo", repo] if repo else []
-    result = run(["gh", "pr", "view", str(number), *scope, "--json", fields], timeout=timeout)
+def gh_json(args, timeout):
+    result = run(["gh", *args], timeout=timeout)
     if result.returncode:
         raise Failure("gh: " + result.stderr.strip())
     value = json.loads(result.stdout)
     if not isinstance(value, dict):
         raise Failure("invalid PR response")
     return value
+
+
+def gh_view(number, fields, timeout=60, repo=None):
+    scope = ["--repo", repo] if repo else []
+    return gh_json(["pr", "view", str(number), *scope, "--json", fields], timeout)
 
 
 def delete_local_branch(args):
@@ -315,11 +319,8 @@ def independent(state, pr, tester):
 
 def snapshot_pr(repo, number, timeout):
     owner, name = repo.split("/")
-    result = run(["gh", "api", "graphql", "-f", "query=" + SNAPSHOT, "-f", "owner=" + owner,
-                  "-f", "repo=" + name, "-F", "pr=" + str(number)], timeout=timeout)
-    if result.returncode:
-        raise Failure("gh: " + result.stderr.strip())
-    value = json.loads(result.stdout)
+    value = gh_json(["api", "graphql", "-f", "query=" + SNAPSHOT, "-f", "owner=" + owner,
+                     "-f", "repo=" + name, "-F", "pr=" + str(number)], timeout)
     if value.get("errors"):
         raise Failure("gh: GraphQL errors")
     found = value["data"]["repository"]
@@ -487,7 +488,7 @@ def file_hash(parent, name, expected):
     return digest.hexdigest()
 
 
-def scratch_snapshot(path, parent_fd=None):
+def scratch_snapshot(path, parent_fd):
     records, identities = [], {}
 
     def visit(parent, name, relative):
@@ -503,12 +504,7 @@ def scratch_snapshot(path, parent_fd=None):
         else:
             raise Retained("symlink or special scratch entry " + relative)
 
-    if parent_fd is None:
-        path = scratch_entry(path)
-        with closing_fd(open_directory(path.parent)) as fd:
-            visit(fd, path.name, ".")
-    else:
-        visit(parent_fd, path.name, ".")
+    visit(parent_fd, path.name, ".")
     return digest(records), records, identities
 
 
@@ -516,7 +512,8 @@ def scratch_digest(args):
     path = scratch_entry(args.path)
     if not path_exists(path):
         return "absent", "scratch-path"
-    return "done", scratch_snapshot(path)[0]
+    with closing_fd(open_directory(path.parent)) as parent:
+        return "done", scratch_snapshot(path, parent)[0]
 
 
 def require_untracked(path):
@@ -542,24 +539,22 @@ def require_untracked(path):
 
 def unlink_snapshot(parent, name, records, identities):
     # Post-order delete only inventoried entries; scoped no-follow fds pin ancestors, O(depth) fds.
-    entries = {record[0]: record for record in records}
     children = {}
-    for relative in entries:
-        if relative != ".":
-            children.setdefault(str(Path(relative).parent), []).append(relative)
+    for record in records[1:]:  # records[0] is the root, "."
+        children.setdefault(str(Path(record[0]).parent), []).append(record)
 
     def unchanged(fd, leaf, relative):
         info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
         if identity(info) != identities[relative]:
             raise Retained("scratch entry changed before unlink")
 
-    def remove(fd, leaf, relative):
+    def remove(fd, leaf, record):
+        relative = record[0]
         unchanged(fd, leaf, relative)
-        record = entries[relative]
         if record[1] == "directory":
             with checked_directory(fd, leaf, identities[relative], "scratch directory changed before unlink") as child:
                 for item in children.get(relative, ()):
-                    remove(child, Path(item).name, item)
+                    remove(child, Path(item[0]).name, item)
             unchanged(fd, leaf, relative)
             os.rmdir(leaf, dir_fd=fd)
         else:
@@ -567,7 +562,7 @@ def unlink_snapshot(parent, name, records, identities):
                 raise Retained("scratch hash changed before unlink")
             os.unlink(leaf, dir_fd=fd)
 
-    remove(parent, name, ".")
+    remove(parent, name, records[0])
 
 
 def delete_scratch(args):
