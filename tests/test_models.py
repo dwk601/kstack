@@ -285,9 +285,13 @@ class CmdCliTest(unittest.TestCase):
                         finish__allow_deploy=deploy, finish__watch_timeout_minutes=7)
                 self.assertEqual(self.shown_finish(c), c["finish"])
 
-    def test_workers_use_one_preset(self):
-        out = [run_cli(cfg(), "cmd", "workers", "--index", str(i)).stdout.strip() for i in range(3)]
-        self.assertEqual(out, ["pi --model prov/builder-1:medium"] * 3)
+    def test_single_preset_roles_ignore_the_index(self):
+        for role, config, command in (
+                ("workers", cfg(), "pi --model prov/builder-1:medium"),
+                ("verifiers", cfg(roles__verifiers="critic"), "pi --model prov/critic-1:high")):
+            with self.subTest(role=role):
+                out = [run_cli(config, "cmd", role, "--index", str(i)).stdout.strip() for i in (0, 2)]
+                self.assertEqual(out, [command] * 2)
 
     def test_verifier_lanes_rotate_across_pool_no_cap(self):
         out = [run_cli(cfg(), "cmd", "verifiers", "--index", str(i)).stdout.strip() for i in range(4)]

@@ -109,6 +109,7 @@ class LogTests(unittest.TestCase):
         self.refused("approve", "job", "--by", "lead", "--pr", "1", "--pr", "1")
         self.log("approve", "job", "--by", "lead", "--pr", "1", "--pr", "2")
         self.refused("approve", "job", "--by", "lead", "--pr", "2", "--pr", "3")
+        self.log("approve", "job", "--by", "lead", "--pr", "3")  # other PRs can follow
         self.refused(*self.proof("ghost"))
         self.refused(*self.proof())
         self.refused(*self.proof("tester", head="abc"))
@@ -119,7 +120,7 @@ class LogTests(unittest.TestCase):
         records = self.records()
         self.assertEqual([r["event"] for r in records],
                          ["start", "agent", "agent", "agent", "decision", "owner", "author",
-                          "approve", "test", "test"])
+                          "approve", "approve", "test", "test"])
         approval, local = records[7], records[-1]
         self.assertEqual(approval["prs"], [1, 2])
         self.assertIsNone(local["pr"])
@@ -171,7 +172,8 @@ class LogTests(unittest.TestCase):
         line = lambda **changes: json.dumps(dict(last, **changes)).encode() + b"\n"
         duplicate_key = line()[:-2] + b',"result":"FAIL"}\n'
         nested = b"[" * 100000 + b"\n"
-        written = (b"not json\n", duplicate_key, nested, good.splitlines()[0] + b"\n")
+        bad_times = (line(at="yesterday"), line(at=None), line(at={}))
+        written = (b"not json\n", duplicate_key, nested, good.splitlines()[0] + b"\n", *bad_times)
         for tail in (b'{"event":"te', good.splitlines()[-1], b"\n", b"[]\n", b"\xff\n",
                      line(event="unknown"), line(pr=True), line(pr="1"), line(head="abc"),
                      line(testers="tester"), line(extra=1), *written):

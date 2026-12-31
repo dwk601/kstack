@@ -15,6 +15,7 @@ import time
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.\.?$)[A-Za-z0-9._-]+")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+AT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 RESULTS = ("PASS", "FAIL", "BLOCKED")
 ROLES = ("planner", "plan_critic", "workers", "reviewer", "verifiers")  # as in kstack-models
 TESTER_ROLES = ("reviewer", "verifiers")
@@ -58,6 +59,7 @@ def apply(state, record):
     event = record.get("event")
     require(isinstance(event, str) and event in FIELDS, "unknown event")
     require(set(record) == {"event", "at", *FIELDS[event].split()}, "wrong fields for " + event)
+    require(matches(AT, record["at"]), "invalid timestamp")
     require((event == "start") == (not state), "exactly one start record, first")
     known = lambda value: isinstance(value, str) and value in state["agents"]
     if event == "start":

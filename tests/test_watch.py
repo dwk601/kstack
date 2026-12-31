@@ -255,6 +255,9 @@ print(json.dumps(json.loads(os.environ['PAGES'])[len(calls)-1]))
         self.assertEqual(self.run_fake('wait', 0, page(), flags=['--deadline', str(time.time() + 10)]), 'READY')
         self.assertEqual(self.run_fake('status', 6, page(checks=connection([]))), 'NO_CI')
         self.assertEqual(self.run_fake('status', 1, {}), 'UNKNOWN')
+        short = ['--deadline', str(time.time() + 1.5)]  # expires during the first backoff
+        self.assertEqual(self.run_fake('wait', 3, page(mergeable='UNKNOWN'), flags=short), 'TIMEOUT')
         for code, decision, fields in [(3, 'PENDING', dict(mergeable='UNKNOWN')),
-                                       (5, 'CHANGED', dict(headRefOid=TIP)), (7, 'MERGED', dict(state='MERGED'))]:
+                                       (5, 'CHANGED', dict(headRefOid=TIP)), (7, 'MERGED', dict(state='MERGED')),
+                                       (7, 'CLOSED', dict(state='CLOSED'))]:
             self.assertEqual(self.run_fake('status', code, page(**fields)), decision)

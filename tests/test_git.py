@@ -885,10 +885,9 @@ save()
         if approve:
             self.log("approve", job, "--by", "lead", *[x for n in approve for x in ("--pr", n)])
 
-    def verdict(self, head=None, base_sha=None, result="PASS", testers=("tester",), job="job",
-                pr=7, base_ref="main"):
+    def verdict(self, head=None, result="PASS", testers=("tester",), job="job", pr=7):
         self.log("test", job, *(("--pr", pr) if pr else ()), "--head", head or self.base,
-                 "--base-ref", base_ref, "--base-sha", base_sha or self.base,
+                 "--base-ref", "main", "--base-sha", self.base,
                  *[x for t in testers for x in ("--tester", t)],
                  "--result", result, "--evidence", "fixture checks")
 
@@ -957,8 +956,10 @@ save()
     def test_merge_needs_the_latest_pass_for_this_pr(self):
         self.fake_gh()
         self.allow_merge()
-        self.start_job()
-        self.refused("PASS")  # no verdict, despite standing permission
+        self.start_job(approve=())
+        self.refused("PASS")  # standing permission alone is no verdict
+        self.log("approve", "job", "--by", "lead", "--pr", "7")
+        self.refused("PASS")  # nor is permission plus approval
         self.agent("owner2")
         self.log("owner", "job", "--pr", "8", "--agent", "owner2")
         self.verdict(pr=8)
@@ -1178,7 +1179,9 @@ save()
         self.verdict()
         log = self.log_dir() / "job.jsonl"
         good = log.read_bytes()
-        for tail, message in ((b'{"event":"test"', "log"), (b"[" * 100000 + b"\n", "log: malformed")):
+        bad_time = json.dumps(dict(json.loads(good.splitlines()[-1]), at=None)).encode() + b"\n"
+        for tail, message in ((b'{"event":"test"', "log"), (b"[" * 100000 + b"\n", "log: malformed"),
+                              (bad_time, "invalid timestamp")):
             with self.subTest(tail=tail[:20]):
                 log.write_bytes(good + tail)
                 self.refused(message)
@@ -1230,7 +1233,7 @@ save()
                 self.assertTrue(json.loads(self.gh_state.read_text())["requested"])
                 self.assertEqual(len(self.api_calls()), 3)
 
-    def assert_unproven(self, tip, mappings, *extra):
+    def assert_unproven(self, tip, mappings):
         """Each (API mapping, via-head) leaves the worker branch and its config alone."""
         self.git("config", "branch.worker.note", "preserve with branch")
         before = self.branch_config("worker")
@@ -1238,7 +1241,7 @@ save()
             with self.subTest(mapping=mapping, via=via):
                 self.fake_gh(**mapping)
                 self.local_delete(expect=tip, extra=("--pr", "7", *(("--via-head", via) if via else ()),
-                                                     "--config-digest", self.config_digest(), *extra),
+                                                     "--config-digest", self.config_digest()),
                                   outcome="retained", contains="PR merge mapping unproven"
                                   if via != self.base else "not an ancestor of via-head")
                 self.assertEqual(self.tip("worker"), tip)
