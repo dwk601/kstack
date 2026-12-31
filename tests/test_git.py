@@ -980,7 +980,7 @@ if sys.argv[1:3] == ['pr', 'merge']:
                 s['locked'] = True
 elif sys.argv[1:3] == ['api', 'graphql']:
     print(json.dumps({'data': {'repository': {'nameWithOwner': s['repo'], 'pullRequest': {
-        'number': 7, 'state': s['state'], 'headRefOid': s['head'], 'baseRefName': s['base'],
+        'number': int(sys.argv[-1].split('=')[1]), 'state': s['state'], 'headRefOid': s['head'], 'baseRefName': s['base'],
         'baseRef': {'target': {'oid': s['base_sha']}}}}}}))
 else:
     if s['requested']:

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Stateless, fail-closed Git mechanics; callers prove ownership and quiescence. Writes no files."""
+"""Stateless, fail-closed Git mechanics; callers prove ownership and quiescence. Writes no files.
+merge-pr is gated by the kstack-log job log."""
 import argparse
 import contextlib
 import errno
@@ -9,11 +10,15 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import sys
 import time
 
+SNAPSHOT = """query($owner:String!, $repo:String!, $pr:Int!) {
+ repository(owner:$owner, name:$repo) { nameWithOwner pullRequest(number:$pr) {
+  number state headRefOid baseRefName baseRef { target { oid } } } } }"""
 MARKERS = ("rebase-merge", "rebase-apply", "BISECT_START", "MERGE_HEAD",
            "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer")
 
@@ -219,8 +224,9 @@ def snapshot_branch_config(args):
     return "done", config_snapshot(args.branch)[0]
 
 
-def gh_view(number, fields, timeout=60):
-    result = run(["gh", "pr", "view", str(number), "--json", fields], timeout=timeout)
+def gh_view(number, fields, timeout=60, repo=None):
+    scope = ["--repo", repo] if repo else []
+    result = run(["gh", "pr", "view", str(number), *scope, "--json", fields], timeout=timeout)
     if result.returncode:
         raise Failure("gh: " + result.stderr.strip())
     value = json.loads(result.stdout)
@@ -296,9 +302,65 @@ def user_allows_merge():
     return isinstance(finish, dict) and finish.get("allow_merge") is True
 
 
+def independent(state, pr, tester):
+    """Not the lead, and neither an author nor a descendant of one (the owner is an author)."""
+    if tester == state["lead"]:
+        return False
+    while tester is not None:
+        if tester in state["authors"][pr]:
+            return False
+        tester = state["agents"][tester]
+    return True
+
+
+def snapshot_pr(repo, number, timeout):
+    owner, name = repo.split("/")
+    result = run(["gh", "api", "graphql", "-f", "query=" + SNAPSHOT, "-f", "owner=" + owner,
+                  "-f", "repo=" + name, "-F", "pr=" + str(number)], timeout=timeout)
+    if result.returncode:
+        raise Failure("gh: " + result.stderr.strip())
+    value = json.loads(result.stdout)
+    if value.get("errors"):
+        raise Failure("gh: GraphQL errors")
+    found = value["data"]["repository"]
+    pr = found["pullRequest"]
+    if found["nameWithOwner"].lower() != repo.lower() or pr["number"] != number:
+        raise Failure("GitHub returned a different repository or PR")
+    return pr
+
+
+def submit_merge(args, expected, remaining):
+    """Check the job log and a fresh snapshot, and submit, all under the log lock."""
+    log = runpy.run_path(str(Path(__file__).resolve().parents[2] / "kstack-swarm/scripts/kstack-log"))
+    try:
+        with log["locked"](args.job) as (_, state, _):
+            if not state["repo"] or state["repo"].lower() != args.repo.lower():
+                raise Failure("repository does not match the job log")
+            if state["owners"].get(args.pr) != args.actor:
+                raise Failure("only the logged owner of this PR may merge it")
+            if args.pr not in state["approved"] and not user_allows_merge():
+                raise Failure("merge permission required (user decision)")
+            pr = snapshot_pr(state["repo"], args.pr, remaining())
+            if pr["state"] != "OPEN" or pr["headRefOid"] != expected:
+                raise Failure("PR not OPEN at matched head")
+            base = branch(pr["baseRefName"])
+            proof = state["tests"].get(args.pr)
+            tip = oid(pr["baseRef"]["target"]["oid"])
+            if not proof or (proof["result"], proof["head"], proof["base_ref"], proof["base_sha"]) != (
+                    "PASS", expected, base, tip):
+                raise Failure("latest logged test is not a PASS for this head, base branch and base tip")
+            if not all(independent(state, args.pr, tester) for tester in proof["testers"]):
+                raise Failure("testers are not independent of the lead, owner and authors")
+            result = run(["gh", "pr", "merge", str(args.pr), "--repo", state["repo"], "--" + args.method,
+                          "--match-head-commit", expected], timeout=remaining())
+            if result.returncode:
+                raise Failure("merge refused: " + result.stderr.strip())
+            return state["repo"], base
+    except log["LogError"] as exc:
+        raise Failure(str(exc))
+
+
 def merge_pr(args):
-    if not args.user_consented and not user_allows_merge():
-        raise Failure("merge permission required (user decision)")
     expected = oid(args.match_head)
     deadline = time.monotonic() + args.timeout_seconds
 
@@ -308,21 +370,11 @@ def merge_pr(args):
             raise Failure("pending/timeout awaiting API-confirmed merge")
         return left
 
+    repo, base = submit_merge(args, expected, remaining)
     fields = "state,headRefOid,mergeCommit,baseRefName"
-    pr = gh_view(args.pr, fields, remaining())
-    if pr.get("state") != "OPEN" or pr.get("headRefOid") != expected:
-        raise Failure("PR not OPEN at matched head")
-    base = pr.get("baseRefName")
-    if not isinstance(base, str):
-        raise Failure("PR base missing")
-    branch(base)
-    result = run(["gh", "pr", "merge", str(args.pr), "--" + args.method,
-                  "--match-head-commit", expected], timeout=remaining())
-    if result.returncode:
-        raise Failure("merge refused: " + result.stderr.strip())
     delay = 0.1
     while True:
-        pr = gh_view(args.pr, fields, remaining())
+        pr = gh_view(args.pr, fields, remaining(), repo)
         if pr.get("headRefOid") != expected or pr.get("baseRefName") != base:
             raise Failure("PR head/base changed")
         if pr.get("state") == "MERGED":
@@ -622,7 +674,7 @@ def build_parser():
         remove_worktree: ("path", "expect-head"),
         snapshot_branch_config: ("branch", ""),
         delete_local_branch: ("branch expect base", "config-digest via-head pr"),
-        merge_pr: ("pr match-head", ""),
+        merge_pr: ("job actor repo pr match-head", ""),
         scratch_digest: ("path", ""),
         delete_scratch: ("path expect root", ""),
         sync_local: ("base", "owned-branch owned-expect"),
@@ -640,7 +692,6 @@ def build_parser():
         if name == "merge-pr":
             sub.add_argument("--method", choices=("merge", "squash", "rebase"), required=True)
             sub.add_argument("--timeout-seconds", type=positive_seconds, default=600)
-            sub.add_argument("--user-consented", action="store_true")
     return parser
 
 
