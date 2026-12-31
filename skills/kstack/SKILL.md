@@ -11,9 +11,9 @@ Route explicitly to `../<skill-name>/SKILL.md`:
 - Review/prove: kstack-review/kstack-verify.
 - Configure models: kstack-setup.
 
-Finish scope without reasking; report unrelated improvements only. Size tests to repo. Run real checks (syntax/startup alone insufficient); never weaken them (that hides regressions). Required check unavailable: BLOCKED. Acceptance unmet: partial. Stop at acceptance plus checks, named blocker or budget.
+Finish scope without reasking; report unrelated improvements only. Required check unavailable: BLOCKED. Acceptance unmet: partial. Stop at acceptance plus checks, named blocker or budget.
 
-As lead, delegate all coding per `../kstack-swarm/SKILL.md`; assigned workers/owners do their own. Independent proof needs a nonauthor, ideally another model. Before dispatch read `references/dispatch.md`; brief goal, why, acceptance, remaining fail/fix rounds and deadline. One writer per branch/worktree (no racing commits). Agents may start agents, each registered with the lead first. Reviewers/verifiers leave source unchanged (verdicts bind to checked revisions). Hand off findings/evidence, not reasoning/transcripts.
+As lead, delegate all coding per `../kstack-swarm/SKILL.md`; assigned workers/owners do their own. Independent proof needs a nonauthor, ideally another model. Before dispatch read `references/dispatch.md`. One writer per branch/worktree (no racing commits). Agents may start agents, each registered with the lead first. Reviewers/verifiers leave source unchanged (verdicts bind to checked revisions). Hand off findings/evidence, not reasoning/transcripts.
 
 ## Temporary resources
 
