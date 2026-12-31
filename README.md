@@ -25,7 +25,23 @@ Run `python3 skills/kstack-setup/scripts/kstack-doctor` from the new checkout. R
 npx skills remove -g kstack-execute kstack-debug kstack-eval kstack-improve kstack-no-comments kstack-perf kstack-understand -a <agent> -y
 ```
 
-Keep `-y` when unattended. Rerun the doctor and `python3 skills/kstack-setup/scripts/kstack-models validate --check`. Old `roles.fixer` and `execution` entries are ignored.
+Keep `-y` when unattended. Old `roles.fixer` and `execution` entries are ignored.
+
+No harness is built in anymore. Define every `cli` your presets use under `harnesses`; presets stay as they are. For `pi`:
+
+```json
+{
+  "harnesses": {
+    "pi": {
+      "command": ["pi", "--model", "{model}:{effort}"],
+      "oneshot": ["pi", "-p", "--no-session", "--model", "{model}:{effort}"],
+      "kind": "pi"
+    }
+  }
+}
+```
+
+`codex` and `claude` need entries too. Preset `args` now come last, so put flags that must precede them in the template. Also remove `harnesses.<name>.models`, move inline `custom` preset fields to `harnesses.<name>`, and note that a harness without `kind` now uses `herdr pane run` (kind was inferred from the executable). Then rerun the doctor and `python3 skills/kstack-setup/scripts/kstack-models validate`.
 
 ## Use
 
@@ -49,14 +65,9 @@ Configure with `kstack-setup`, run `kstack <task>`, ship with `kstack-finish`, u
 
 ## Configuration
 
-See [kstack-setup](skills/kstack-setup/SKILL.md) and the [config example](skills/kstack-setup/references/config.example.json). Built-in harnesses are `pi`, `codex` and `claude`, and you can add any agent CLI under `harnesses`. Deploy requires permission you grant in your own config or chat. A merge requires your config's `finish.allow_merge` or your chat approval of named PRs, logged by the lead. See also [cleanup safeguards](skills/kstack-finish/references/cleanup.md).
+See [kstack-setup](skills/kstack-setup/SKILL.md) and the [config example](skills/kstack-setup/references/config.example.json). Add any agent CLI under `harnesses`; nothing is built in. Deploy requires permission you grant in your own config or chat. A merge requires your config's `finish.allow_merge` or your chat approval of named PRs, logged by the lead. See also [cleanup safeguards](skills/kstack-finish/references/cleanup.md).
 
 `plan_critic` is opt-in. Omit it or set it to `null` to skip plan critique. Independent final review and verification are still required.
-
-```sh
-python3 skills/kstack-setup/scripts/kstack-models harnesses
-python3 skills/kstack-setup/scripts/kstack-models validate --check
-```
 
 ## Job log and merge gate
 
