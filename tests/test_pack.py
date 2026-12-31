@@ -63,7 +63,13 @@ class SkillPackTests(unittest.TestCase):
             if path == ROOT / "README.md":
                 # The retired name is allowed only in the upgrade instructions.
                 current, _, upgrade = text.partition("\n## Upgrade\n")
-                self.assertIn("`npx skills remove -g kstack-execute`", upgrade)
+                steps = ["kstack-doctor", "npx skills add", "`extra-skill`",
+                         "`npx skills remove -g kstack-execute -a <agent>`", "`-y`", "validate --check"]
+                for step in steps:
+                    self.assertIn(step, upgrade)
+                self.assertLess(upgrade.index("kstack-doctor"), upgrade.index("npx skills add"))
+                self.assertLess(upgrade.index("npx skills add"), upgrade.index("npx skills remove"))
+                self.assertIn("removed nothing", upgrade)
                 upgrade, _, rest = upgrade.partition("\n## ")
                 text = current + upgrade.replace("kstack-execute", "") + rest
             for name in re.findall(r"\bkstack(?:-[a-z]+)*\b", text):

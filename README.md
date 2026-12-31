@@ -21,12 +21,13 @@ Before refreshing, run `python3 skills/kstack-setup/scripts/kstack-doctor` from 
 
 ## Upgrade
 
-`npx skills add` adds and replaces skills but never removes retired ones. After refreshing:
+A refresh adds and replaces skills but never removes retired ones. From the new checkout:
 
-1. Run the doctor above from the new checkout. A leftover `kstack-execute` shows as `extra-skill`.
+1. Run `python3 skills/kstack-setup/scripts/kstack-doctor`. The old `kstack-execute` copy shows as `extra-skill`; note which roots hold it.
 2. Refresh with the `npx skills add` command above.
-3. Once you have checked it holds nothing of yours, run `npx skills remove -g kstack-execute` (same install scope and agents).
-4. Rerun the doctor and `kstack-models validate --check`.
+3. Check the old copy holds nothing of yours.
+4. Run `npx skills remove -g kstack-execute -a <agent>`, with the same scope and agents as your install. Unattended, add `-y`: without a terminal it otherwise exits 0 having removed nothing.
+5. Rerun the doctor and `python3 skills/kstack-setup/scripts/kstack-models validate --check`.
 
 Old `roles.fixer` and `execution` config entries are ignored.
 
@@ -69,7 +70,7 @@ python3 skills/kstack-setup/scripts/kstack-models validate --check
 
 ## Job log and merge gate
 
-The lead keeps one append-only log per job in `~/.local/state/kstack/<job>.jsonl`. `kstack-git merge-pr` merges only for the PR's logged owner, with permission, and when the latest logged test is a PASS from independent testers at the current head, base branch and base tip.
+The lead keeps one append-only log per job in `~/.local/state/kstack/<job>.jsonl`. One job owns each PR, and merges run one at a time on this machine. `kstack-git merge-pr` merges only for the PR's logged owner, with permission, and when the latest logged test is a PASS from independent testers at the current head, base branch and base tip.
 
 Agent identities, parentage, authorship, approval and evidence are **assertions in this log, not authenticated by GitHub**. Agents share one GitHub login, so any process running as you can falsify records or call GitHub directly. GitHub pins the PR head at merge, not the base tip; the base can advance just before or while a merge is queued.
 

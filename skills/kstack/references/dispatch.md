@@ -2,7 +2,7 @@
 
 MODELS = absolute `../../kstack-setup/scripts/kstack-models`. LOG = absolute `../../kstack-swarm/scripts/kstack-log`. `python3 "$MODELS" validate`. Run printed argv in assigned checkout.
 
-Register in the job log (start one if none, `../../kstack-swarm/SKILL.md`) before starting any agent, child agents included: `python3 "$LOG" agent JOB --id ID --parent <starter-ID> --role ROLE --task TEXT`.
+Register in the job log (start one if none, `../../kstack-swarm/SKILL.md`) before starting any agent, child agents included (redispatching a registered ID: add a decision, not a registration): `python3 "$LOG" agent JOB --id ID --parent <starter-ID> --role ROLE --task TEXT`.
 
 Start brief with role + job, own ID, lead ID + “read <absolute kstack/SKILL.md> first”. Stdout: workers/owners `task | SHA | files | checks + results | assumptions | problems`, others skill format; all add `problems` (missing files/credentials, silent tool failures) or none.
 
