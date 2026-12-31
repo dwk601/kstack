@@ -4,9 +4,9 @@ MODELS = absolute `../../kstack-setup/scripts/kstack-models`. LOG = absolute `..
 
 Register in the job log (start one if none, `../../kstack-swarm/SKILL.md`) before starting any agent, child agents included (redispatching a registered ID: add a decision, not a registration): `python3 "$LOG" agent JOB --id ID --parent <starter-ID> --role ROLE --task TEXT`.
 
-Start brief with role + job, own ID, lead ID + “read <absolute kstack/SKILL.md> first”. Stdout: workers/owners `task | SHA | files | checks + results | assumptions | problems`, others skill format; all add `problems` (missing files/credentials, silent tool failures) or none.
+Start brief with role + job, own ID, lead ID + “read <absolute kstack/SKILL.md> first”. Stdout: workers/owners `task | SHA | files | checks + results | assumptions | problems`, others skill format; report blockers.
 
-Cap concurrency by free memory; unknown: serialize. Skip disabled roles; never substitute another agent. Independent final review (`reviewer`) and verification (`verifiers`) remain required.
+Cap concurrency by free memory; unknown: serialize. Skip disabled plan_critic. Independent final review (`reviewer`) and verification (`verifiers`) remain required.
 
 `HERDR_ENV=1` (required only for Autopilot-full):
 1. `herdr pane split --current --direction right --cwd <path> --no-focus`

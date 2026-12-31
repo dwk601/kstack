@@ -8,8 +8,6 @@ disable-model-invocation: true
 
 First: `../kstack/SKILL.md`.
 
-Read `references/efficiency.md`. PR → green → merge → deploy → cleanup → local sync.
-
 `finish.target`: request > project > user > `complete`.
 - `pr-green`: verified PR checks/reviews; retain source, no merge.
 - `merged`: merge + postmerge gates; observe automatic delivery only.

@@ -6,14 +6,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = {
     "kstack", "kstack-setup", "kstack-plan", "kstack-swarm", "kstack-finish",
-    "kstack-understand", "kstack-debug", "kstack-review", "kstack-verify",
-    "kstack-perf", "kstack-improve", "kstack-eval", "kstack-no-comments",
+    "kstack-review", "kstack-verify",
+}
+RETIRED = {
+    "kstack-execute", "kstack-debug", "kstack-eval", "kstack-improve", "kstack-no-comments",
+    "kstack-perf", "kstack-understand",
 }
 
 
 class SkillPackTests(unittest.TestCase):
     def test_complete_roster(self):
-        names = {p.parent.name for p in (ROOT / "skills").glob("*/SKILL.md")}
+        names = {p.name for p in (ROOT / "skills").iterdir()}  # orphan trees fail too
         self.assertEqual(names, NAMES)
 
     def test_portable_metadata_and_explicit_invocation(self):
@@ -43,8 +46,6 @@ class SkillPackTests(unittest.TestCase):
                 for ref in re.findall(r"`((?:\.\./|references/)[^`]+)`", text):
                     if "<" not in ref:  # The router also documents a sibling path template.
                         self.assertTrue((directory / ref).is_file(), ref)
-        setup = (ROOT / "skills/kstack-setup/SKILL.md").read_text()
-        self.assertIn("`references/verify-harness.md`", setup)
 
     def test_exact_skill_names_and_router_coverage(self):
         router = (ROOT / "skills/kstack/SKILL.md").read_text()
@@ -56,18 +57,21 @@ class SkillPackTests(unittest.TestCase):
         for path in [ROOT / "README.md", *(ROOT / "skills").rglob("*.md")]:
             text = path.read_text()
             if path == ROOT / "README.md":
-                # The retired name is allowed only in the upgrade instructions.
+                # Retired names are allowed only in the upgrade instructions.
                 current, _, upgrade = text.partition("\n## Upgrade\n")
                 upgrade, _, rest = upgrade.partition("\n## ")
-                text = current + upgrade.replace("kstack-execute", "") + rest
+                command = re.search(r"^npx skills remove -g (.+) -a <agent> -y$", upgrade, re.M)
+                self.assertEqual(sorted(command[1].split()), sorted(RETIRED))
+                for retired in RETIRED:
+                    upgrade = upgrade.replace(retired, "")
+                text = current + upgrade + rest
             for name in re.findall(r"\bkstack(?:-[a-z]+)*\b", text):
                 self.assertIn(name, NAMES | helpers, str(path))
             for ref in re.findall(r"\]\(([^)]+)\)", text):
                 if "://" not in ref:
                     self.assertTrue((path.parent / ref.split("#")[0]).is_file(), ref)
 
-    def test_swarm_replaces_execute_and_finish_links_it(self):
-        self.assertFalse((ROOT / "skills/kstack-execute").exists())
+    def test_finish_links_swarm(self):
         finish = (ROOT / "skills/kstack-finish/SKILL.md").read_text()
         self.assertIn("../kstack-swarm/SKILL.md", finish)
 

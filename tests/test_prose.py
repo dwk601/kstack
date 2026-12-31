@@ -14,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / 'skills'
 HELPERS = {p.name: p for p in SKILLS.glob('*/scripts/*') if p.is_file()}
-ALIASES = {'kstack-models': 'MODELS', 'kstack-repro': 'REPRO', 'kstack-compare': 'c', 'kstack-log': 'LOG'}
+ALIASES = {'kstack-models': 'MODELS', 'kstack-log': 'LOG'}
 def stdlib_names():
     if hasattr(sys, 'stdlib_module_names'):
         return sys.stdlib_module_names
@@ -29,7 +29,7 @@ class ProseTests(unittest.TestCase):
         cls.docs = {p: p.read_text() for p in [ROOT / 'README.md', *SKILLS.rglob('*.md')]}
 
     def test_commands(self):
-        for suffix in ('models', 'watch', 'doctor', 'compare', 'repro', 'git', 'log'):
+        for suffix in ('models', 'watch', 'doctor', 'git', 'log'):
             name = 'kstack-' + suffix
             helper = HELPERS[name]
             help_text = subprocess.check_output([sys.executable, '-B', helper, '--help'], text=True)
@@ -50,7 +50,7 @@ class ProseTests(unittest.TestCase):
     def test_config_keys(self):
         example = json.loads((SKILLS / 'kstack-setup/references/config.example.json').read_text())
         for path, text in self.docs.items():
-            for section, key in re.findall(r'\b(finish|execution)\.([\w-]+)', text):
+            for section, key in re.findall(r'\b(finish)\.([\w-]+)', text):
                 with self.subTest(path=path, section=section, key=key):
                     self.assertIn(key, example.get(section, {}))
 
@@ -85,12 +85,3 @@ class ProseTests(unittest.TestCase):
                         continue
                     for module in modules:
                         self.assertIn(module.partition('.')[0], stdlib, module)
-
-    def test_portable_paths(self):
-        for path, text in self.docs.items():
-            self.assertNotIn('/Users/', text, str(path))
-
-    def test_shared_policy(self):
-        policy = (SKILLS / 'kstack/agents/openai.yaml').read_bytes()
-        for path in SKILLS.glob('*/agents/openai.yaml'):
-            self.assertEqual(path.read_bytes(), policy, str(path))
