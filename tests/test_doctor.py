@@ -190,6 +190,12 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             ('SKILL.md', 'divergent'), ('references/help.md', 'missing'),
             ('agents/openai.yaml', 'missing')])
 
+    def test_default_discovery_finds_legacy_only_pi_root(self):
+        legacy = self.home / '.pi/agent/skills'
+        (legacy / 'kstack-execute').mkdir(parents=True)
+        self.assertIn((str(legacy), 'kstack-execute', 'extra-skill'),
+                      [(r['root'], r['skill'], r['status']) for r in self.scan(code=1)])
+
     def test_missing_and_self_references(self):
         (self.root / HELPER).unlink()
         self.assertEqual([r['status'] for r in self.scan(code=1)], ['missing'])
