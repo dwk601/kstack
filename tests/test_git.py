@@ -99,8 +99,8 @@ class Sandbox(unittest.TestCase):
         if job == "job":
             self.log("owner", job, "--pr", 7, "--agent", "owner")
 
-    def verdict(self, result="PASS", testers=("tester",), pr=7):
-        self.log("test", "job", *(("--pr", pr) if pr else ()), "--head", self.base,
+    def verdict(self, result="PASS", testers=("tester",), pr=7, head=None):
+        self.log("test", "job", *(("--pr", pr) if pr else ()), "--head", head or self.base,
                  "--base-ref", "main", "--base-sha", self.base,
                  *[arg for tester in testers for arg in ("--tester", tester)],
                  "--result", result, "--evidence", "checks")
@@ -173,10 +173,11 @@ class Sandbox(unittest.TestCase):
             self.refused(reason)
         self.gh()
         self.agent("child", "owner", "reviewer")
+        self.agent("grandchild", "child", "reviewer")
         self.agent("writer", role="reviewer")
         self.agent("writer-child", "writer", "reviewer")
         self.log("author", "job", "--pr", 7, "--agent", "writer")
-        for tester in ("child", "writer", "writer-child"):
+        for tester in ("child", "grandchild", "writer", "writer-child"):
             self.verdict(testers=(tester,))
             self.refused("independent")
         self.verdict(testers=("tester", "child"))
@@ -187,11 +188,16 @@ class Sandbox(unittest.TestCase):
         self.refused("independent")
         self.verdict()
         for change, reason in ((dict(merge=other), "not on fetched base"),
-                               (dict(after=dict(head=other)), "head/base changed")):
+                               (dict(after=dict(head=other)), "head/base changed"),
+                               (dict(after=dict(base="release")), "head/base changed")):
             self.gh(**change)
             self.script(*self.merge_args(), code=2, reason=reason)
         self.gh()
         self.script(*self.merge_args())
+        self.gh(head=other)  # the merge SHA reaches the base, the verified head never does
+        self.verdict(head=other)
+        self.script(*self.merge_args(head=other), code=2,
+                    reason="verified head not on fetched base")
 
     def test_serial_merge(self):
         self.gh(hold=True)  # the first merge stays unconfirmed
@@ -340,6 +346,11 @@ class Sandbox(unittest.TestCase):
         digest = self.script("scratch-digest", "--path", note)
         self.script(*delete(note))
         self.assertFalse(note.exists())
+        tracked = self.repo / "product.md"
+        digest = self.script("scratch-digest", "--path", tracked)
+        (self.repo / ".git/index").write_bytes(b"corrupt")
+        self.script(*delete(tracked, self.repo), code=2, reason="cannot prove untracked scratch")
+        self.assertEqual(tracked.read_text(), "product.md")
 
     def test_safe_sync(self):
         self.git("switch", "-c", "delivered")
