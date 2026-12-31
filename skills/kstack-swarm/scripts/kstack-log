@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Append-only job decision log in ~/.local/state/kstack; kstack-git replays it to gate merges.
+Records are assertions by same-user agents, not authentication. Stdlib, Python 3.8+, POSIX."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import time
+
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.\.?$)[A-Za-z0-9._-]+")
+SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+AT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+RESULTS = ("PASS", "FAIL", "BLOCKED")
+FIELDS = {
+    "start": "lead repo", "agent": "id parent role task", "decision": "by text",
+    "owner": "pr agent", "author": "pr agent", "approve": "by prs source",
+    "test": "pr head base_ref base_sha testers result evidence",
+}
+
+
+class LogError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise LogError("log: " + message)
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def number(value):
+    return type(value) is int and value > 0
+
+
+def unique(values, valid):
+    return (isinstance(values, list) and bool(values) and all(valid(v) for v in values)
+            and len(set(values)) == len(values))
+
+
+def apply(state, record, job):
+    """Validate one record against the history so far, then fold it into state."""
+    require(isinstance(record, dict), "record must be an object")
+    event = record.get("event")
+    require(isinstance(event, str) and event in FIELDS, "unknown event")
+    require(set(record) == set("v event at job".split() + FIELDS[event].split()), "wrong fields for " + event)
+    require(type(record["v"]) is int and record["v"] == 1, "unsupported version")
+    require(record["job"] == job, "job mismatch")
+    require(matches(AT, record["at"]), "invalid timestamp")
+    require((event == "start") == (not state), "exactly one start record, first")
+    known = lambda value: isinstance(value, str) and value in state["agents"]
+    if event == "start":
+        require(matches(NAME, record["lead"]), "invalid lead ID")
+        require(record["repo"] is None or matches(REPO, record["repo"]), "repo must be OWNER/REPO")
+        state.update(lead=record["lead"], repo=record["repo"], agents={record["lead"]: None},
+                     owners={}, authors={}, approved=set(), tests={})
+    elif event == "agent":
+        require(matches(NAME, record["id"]) and record["id"] not in state["agents"], "invalid or duplicate agent ID")
+        require(known(record["parent"]), "parent is not registered")
+        require(text(record["role"]) and text(record["task"]), "empty role or task")
+        state["agents"][record["id"]] = record["parent"]
+    elif event == "decision":
+        require(known(record["by"]) and text(record["text"]), "unknown actor or empty text")
+    elif event in ("owner", "author"):
+        pr, agent = record["pr"], record["agent"]
+        require(number(pr) and known(agent), "invalid PR or unregistered agent")
+        if event == "owner":
+            require(pr not in state["owners"], "PR already has an owner")
+            state["owners"][pr] = agent
+        state["authors"].setdefault(pr, set()).add(agent)
+    elif event == "approve":
+        require(record["by"] == state["lead"], "only the lead records approval")
+        require(record["source"] == "chat" and unique(record["prs"], number), "invalid approval")
+        require(not state["approved"].intersection(record["prs"]), "PR already approved")
+        state["approved"].update(record["prs"])
+    else:
+        require(record["pr"] is None or number(record["pr"]), "invalid PR")
+        require(matches(SHA, record["head"]) and matches(SHA, record["base_sha"]), "full SHA required")
+        require(text(record["base_ref"]) and text(record["evidence"]), "empty base ref or evidence")
+        require(unique(record["testers"], known), "testers must be registered and unique")
+        require(record["result"] in RESULTS, "unknown result")
+        if record["pr"] is not None:
+            state["tests"][record["pr"]] = record
+
+
+def no_duplicates(pairs):
+    require(len(dict(pairs)) == len(pairs), "duplicate key")
+    return dict(pairs)
+
+
+def replay(data, job):
+    require(data.endswith(b"\n"), "empty or unterminated log")
+    state, records = {}, []
+    for line in data[:-1].split(b"\n"):
+        try:
+            record = json.loads(line.decode(), object_pairs_hook=no_duplicates)
+        except ValueError:
+            raise LogError("log: malformed record")
+        apply(state, record, job)
+        records.append(record)
+    return state, records
+
+
+def log_path(job):
+    require(matches(NAME, job), "invalid job name")
+    return Path.home() / ".local/state/kstack" / (job + ".jsonl")
+
+
+def open_log(path, flags):
+    require(not path.parent.is_symlink(), "symlinked log directory")
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise LogError("log: not a regular file")
+    return fd
+
+
+@contextlib.contextmanager
+def locked(job, exclusive=True, write=False):
+    """Yield (fd, state, records) of a validated log while holding its lock."""
+    fd = open_log(log_path(job), os.O_RDWR | os.O_APPEND if write else os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            data = stream.read()
+        yield (fd, *replay(data, job))
+    finally:
+        os.close(fd)
+
+
+def write(fd, record):
+    data = (json.dumps(record, separators=(",", ":")) + "\n").encode()
+    while data:
+        data = data[os.write(fd, data):]
+    os.fsync(fd)
+
+
+def record_for(event, job, **fields):
+    return dict(v=1, event=event, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), job=job, **fields)
+
+
+def start(job, lead, repo):
+    path = log_path(job)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    record = record_for("start", job, lead=lead, repo=repo)
+    apply({}, record, job)
+    require(not path.parent.is_symlink(), "symlinked log directory")
+    path.parent.chmod(0o700)
+    fd = open_log(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.fchmod(fd, 0o600)
+        write(fd, record)
+    finally:
+        os.close(fd)
+
+
+def append(event, job, **fields):
+    with locked(job, write=True) as (fd, state, _):
+        record = record_for(event, job, **fields)
+        apply(state, record, job)
+        write(fd, record)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="kstack-log", description=__doc__)
+    commands = parser.add_subparsers(dest="cmd", required=True)
+    specifications = {
+        "start": "lead [repo]", "agent": "id parent role task", "decision": "by text",
+        "owner": "pr agent", "author": "pr agent", "approve": "by pr+",
+        "test": "[pr] head base-ref base-sha tester+ result evidence", "show": "",
+    }
+    for name, flags in specifications.items():
+        sub = commands.add_parser(name)
+        sub.add_argument("job")
+        for spec in flags.split():
+            flag = spec.strip("[]+")
+            options = dict(required=not spec.startswith("["))
+            if flag == "pr":
+                options["type"] = int
+            if spec.endswith("+"):
+                options.update(action="append", dest=flag + "s")
+            if flag == "result":
+                options["choices"] = RESULTS
+            sub.add_argument("--" + flag, **options)
+    return parser
+
+
+def main(argv=None):
+    args = vars(build_parser().parse_args(argv))
+    command, job = args.pop("cmd"), args.pop("job")
+    try:
+        if command == "start":
+            start(job, **args)
+        elif command == "show":
+            with locked(job, exclusive=False) as (_, _, records):
+                for record in records:
+                    print(json.dumps(record, separators=(",", ":")))
+        else:
+            if command == "approve":
+                args["source"] = "chat"
+            append(command, job, **args)
+    except (LogError, OSError) as exc:
+        print("kstack-log: %s" % exc, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
