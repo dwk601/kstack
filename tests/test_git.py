@@ -1,5 +1,6 @@
 """Offline script scenarios: isolated Git, file:// remotes and a fixture gh API."""
 import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -951,11 +953,11 @@ class GitScriptTests(unittest.TestCase):
 
     def fake_gh(self, head=None, merge=None, polls=1, initial="OPEN",
                 poll_head=None, poll_base=None, poll_state=None, base_sha=None,
-                base_name="main", repo="o/r"):
+                base_name="main", repo="o/r", withdraw=False):
         self.gh_state = self.root / "gh-state.json"
         self.gh_state.write_text(json.dumps(dict(head=head or self.base, merge=merge or self.base,
                                                  polls=polls, state=initial, calls=[], requested=False,
-                                                 base=base_name, base_sha=base_sha or self.base, repo=repo,
+                                                 base=base_name, base_sha=base_sha or self.base, repo=repo, withdraw=withdraw,
                                                  poll_head=poll_head,
                                                  poll_base=poll_base, poll_state=poll_state)))
         self.env["FAKE_GH_STATE"] = str(self.gh_state)
@@ -964,6 +966,11 @@ class GitScriptTests(unittest.TestCase):
 p = pathlib.Path(os.environ['FAKE_GH_STATE'])
 s = json.loads(p.read_text())
 s['calls'].append(sys.argv[1:])
+def save():
+    temp = p.with_name(p.name + str(os.getpid()))
+    temp.write_text(json.dumps(s))
+    temp.replace(p)
+save()  # attempted calls stay recorded even when validation below fails
 if sys.argv[1:3] == ['pr', 'merge']:
     assert '--delete-branch' not in sys.argv
     assert sys.argv[-2:] == ['--match-head-commit', s['head']]
@@ -979,6 +986,12 @@ if sys.argv[1:3] == ['pr', 'merge']:
             except BlockingIOError:
                 s['locked'] = True
 elif sys.argv[1:3] == ['api', 'graphql']:
+    query = next(a for a in sys.argv if a.startswith('query='))
+    for field in ('nameWithOwner', 'pullRequest(number:$pr)', 'number', 'state', 'headRefOid',
+                  'baseRefName', 'baseRef', 'target', 'oid'):
+        assert field in query, field
+    if s['withdraw']:
+        pathlib.Path(os.environ['KSTACK_CONFIG']).write_text('{"finish":{"allow_merge":false}}')
     print(json.dumps({'data': {'repository': {'nameWithOwner': s['repo'], 'pullRequest': {
         'number': int(sys.argv[-1].split('=')[1]), 'state': s['state'], 'headRefOid': s['head'], 'baseRefName': s['base'],
         'baseRef': {'target': {'oid': s['base_sha']}}}}}}))
@@ -992,7 +1005,7 @@ else:
                 s[field] = s['poll_' + field]
     print(json.dumps(dict(state=s['state'], headRefOid=s['head'],
                          mergeCommit={'oid': s['merge']}, baseRefName=s['base'])))
-p.write_text(json.dumps(s))
+save()
 ''')
         executable.chmod(0o755)
 
@@ -1002,13 +1015,13 @@ p.write_text(json.dumps(s))
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def agent(self, name, parent="lead", job="job"):
-        self.log("agent", job, "--id", name, "--parent", parent, "--role", "workers", "--task", "t")
+    def agent(self, name, parent="lead", job="job", role="workers"):
+        self.log("agent", job, "--id", name, "--parent", parent, "--role", role, "--task", "t")
 
     def start_job(self, job="job", repo="o/r", owner=True, approve=(7,)):
         self.log("start", job, "--lead", "lead", *(("--repo", repo) if repo else ()))
         self.agent("owner", job=job)
-        self.agent("tester", job=job)
+        self.agent("tester", job=job, role="verifiers")
         if owner:
             self.log("owner", job, "--pr", "7", "--agent", "owner")
         if approve:
@@ -1053,8 +1066,10 @@ p.write_text(json.dumps(s))
         self.allow_merge()
         self.refused(args=["merge-pr", "--pr", "7", "--match-head", self.base,
                            "--method", "merge", "--timeout-seconds", "2"])
-        self.start_job()
+        self.start_job(approve=())
         self.refused("PASS")
+        self.verdict()
+        self.merge_cli(contains=self.base)
 
     def test_merge_cannot_use_bare_chat_flag(self):
         self.fake_gh()
@@ -1067,7 +1082,6 @@ p.write_text(json.dumps(s))
     def test_merge_requires_owner_and_approved_pr(self):
         self.fake_gh()
         self.start_job("unowned", owner=False)
-        self.verdict(job="unowned")
         self.refused("owner", job="unowned")
         self.start_job(approve=(8,))
         self.verdict()
@@ -1095,6 +1109,8 @@ p.write_text(json.dumps(s))
         self.fake_gh()
         self.start_job()
         self.refused("PASS")
+        self.agent("owner2")
+        self.log("owner", "job", "--pr", "8", "--agent", "owner2")
         self.verdict(pr=8)
         self.refused("PASS")
         for result in ("FAIL", "BLOCKED"):
@@ -1122,10 +1138,13 @@ p.write_text(json.dumps(s))
         self.start_job()
         for name, parent in (("child", "owner"), ("grandchild", "child"), ("writer", "lead"),
                              ("writerchild", "writer"), ("late", "lead")):
-            self.agent(name, parent)
+            self.agent(name, parent, role="reviewer")
+        for tester in ("lead", "owner"):  # refused at append by role
+            with self.subTest(tester=tester), self.assertRaises(AssertionError):
+                self.verdict(testers=(tester,))
         self.log("author", "job", "--pr", "7", "--agent", "writer")
-        for testers in (("lead",), ("owner",), ("child",), ("grandchild",), ("writer",),
-                        ("writerchild",), ("tester", "grandchild")):
+        for testers in (("child",), ("grandchild",), ("writer",), ("writerchild",),
+                        ("tester", "grandchild")):
             with self.subTest(testers=testers):
                 self.verdict(testers=testers)
                 self.refused("independent")
@@ -1136,7 +1155,7 @@ p.write_text(json.dumps(s))
     def test_merge_accepts_independent_pass_and_pins_request(self):
         self.fake_gh(polls=2)
         self.start_job()
-        self.agent("second", "tester")
+        self.agent("second", "tester", role="reviewer")
         self.verdict(result="FAIL")
         self.verdict(testers=("tester", "second"))
         self.merge_cli(contains=self.base)
@@ -1165,6 +1184,103 @@ p.write_text(json.dumps(s))
         self.fake_gh(base_sha=advanced)
         eight[eight.index("--actor") + 1] = "owner2"
         self.refused("PASS", args=eight)
+
+    def test_fake_gh_records_rejected_calls_and_checks_the_query(self):
+        self.fake_gh()
+        for argv in (["pr", "merge", "7", "--match-head-commit", "f" * 40],
+                     ["api", "graphql", "-f", "query=INVALID", "-F", "pr=7"]):
+            result = subprocess.run([str(self.bin / "gh"), *argv], env=self.env,
+                                    capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(result.returncode, 0, argv)
+            self.assertEqual(json.loads(self.gh_state.read_text())["calls"][-1], argv)
+
+    def log_dir(self):
+        return Path(self.env["HOME"]) / ".local/state/kstack"
+
+    def test_merge_rejects_pass_from_a_second_job(self):
+        self.fake_gh()
+        self.start_job()
+        self.verdict()
+        # A forged or pre-existing second owner of the same repo PR.
+        other = self.log_dir() / "other.jsonl"
+        other.write_text((self.log_dir() / "job.jsonl").read_text()
+                         .replace('"job":"job"', '"job":"other"').replace('"repo":"o/r"', '"repo":"O/R"'))
+        for job in ("job", "other"):
+            with self.subTest(job=job):
+                self.refused("another job", job=job)
+        other.write_text("junk\n")
+        self.refused(str(other))
+        other.unlink()
+        self.merge_cli(contains=self.base)
+
+    def test_merge_rejects_later_unscoped_non_pass_at_the_head(self):
+        self.fake_gh()
+        self.start_job()
+        for result in ("FAIL", "BLOCKED"):
+            with self.subTest(result=result):
+                self.verdict()
+                self.verdict(pr=None, result=result)
+                self.refused("PASS")
+        self.verdict()
+        self.verdict(pr=None, result="FAIL", head="c" * 40)
+        self.merge_cli(contains=self.base)
+
+    def test_merge_rejects_permission_withdrawn_during_snapshot(self):
+        self.start_job(approve=())
+        self.verdict()
+        self.allow_merge()
+        self.fake_gh(withdraw=True)
+        self.refused("permission")
+
+    def test_merge_rejects_deeply_nested_log_record(self):
+        self.fake_gh()
+        self.start_job()
+        self.verdict()
+        with (self.log_dir() / "job.jsonl").open("a") as log:
+            log.write("[" * 100000 + "\n")
+        self.refused("log: malformed")
+
+    def test_merge_lock_wait_respects_deadline(self):
+        self.fake_gh()
+        self.start_job()
+        self.verdict()
+        for held in (self.log_dir() / "job.jsonl", self.log_dir()):
+            with self.subTest(held=held.name):
+                fd = os.open(held, os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    self.refused("timeout", args=self.merge_args() + ["--timeout-seconds", "0.5"])
+                finally:
+                    os.close(fd)
+        self.assertEqual(json.loads(self.gh_state.read_text())["calls"], [])
+
+    def test_merge_serializes_pending_merges_and_keeps_logging_open(self):
+        self.fake_gh(polls=1000)
+        self.start_job(approve=(7, 8))
+        self.agent("owner2")
+        self.log("owner", "job", "--pr", "8", "--agent", "owner2")
+        self.verdict()
+        self.verdict(pr=8)
+        first = subprocess.Popen(
+            [sys.executable, "-B", str(SCRIPT), *self.merge_args(), "--timeout-seconds", "8"],
+            cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10
+            while not json.loads(self.gh_state.read_text())["requested"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            self.log("decision", "job", "--by", "lead", "--text", "logging continues while pending")
+            second = self.merge_args(actor="owner2") + ["--timeout-seconds", "1"]
+            second[second.index("--pr") + 1] = "8"
+            result = subprocess.run([sys.executable, "-B", str(SCRIPT), *second], cwd=self.repo,
+                                    env=self.env, capture_output=True, text=True, timeout=20)
+            calls = json.loads(self.gh_state.read_text())["calls"]
+            self.assertEqual([c[2] for c in calls if c[:2] == ["pr", "merge"]], ["7"])
+            self.assertIn("timeout", result.stdout)
+            self.assertIsNone(first.poll(), "first merge should still be pending")
+        finally:
+            first.kill()
+            first.communicate()
 
     def test_log_local_test_cannot_authorize_pr(self):
         self.fake_gh()

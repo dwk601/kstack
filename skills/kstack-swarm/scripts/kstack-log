@@ -17,6 +17,9 @@ REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.\.?$)[A-Za-z0-9._-]+")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 AT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 RESULTS = ("PASS", "FAIL", "BLOCKED")
+ROLES = ("planner", "plan_critic", "workers", "reviewer", "verifiers")  # as in kstack-models
+TESTER_ROLES = ("reviewer", "verifiers")
+LOCK_WAIT = 10  # seconds; merge uses its own deadline
 FIELDS = {
     "start": "lead repo", "agent": "id parent role task", "decision": "by text",
     "owner": "pr agent", "author": "pr agent", "approve": "by prs source",
@@ -65,12 +68,14 @@ def apply(state, record, job):
         require(matches(NAME, record["lead"]), "invalid lead ID")
         require(record["repo"] is None or matches(REPO, record["repo"]), "repo must be OWNER/REPO")
         state.update(lead=record["lead"], repo=record["repo"], agents={record["lead"]: None},
-                     owners={}, authors={}, approved=set(), tests={})
+                     roles={}, owners={}, authors={}, approved=set(), tests={})
     elif event == "agent":
         require(matches(NAME, record["id"]) and record["id"] not in state["agents"], "invalid or duplicate agent ID")
         require(known(record["parent"]), "parent is not registered")
-        require(text(record["role"]) and text(record["task"]), "empty role or task")
+        require(record["role"] in ROLES, "role must be one of " + ", ".join(ROLES))
+        require(text(record["task"]), "empty task")
         state["agents"][record["id"]] = record["parent"]
+        state["roles"][record["id"]] = record["role"]
     elif event == "decision":
         require(known(record["by"]) and text(record["text"]), "unknown actor or empty text")
     elif event in ("owner", "author"):
@@ -78,6 +83,7 @@ def apply(state, record, job):
         require(number(pr) and known(agent), "invalid PR or unregistered agent")
         if event == "owner":
             require(pr not in state["owners"], "PR already has an owner")
+            require(state["roles"].get(agent) == "workers", "owner must have role workers")
             state["owners"][pr] = agent
         state["authors"].setdefault(pr, set()).add(agent)
     elif event == "approve":
@@ -90,9 +96,14 @@ def apply(state, record, job):
         require(matches(SHA, record["head"]) and matches(SHA, record["base_sha"]), "full SHA required")
         require(text(record["base_ref"]) and text(record["evidence"]), "empty base ref or evidence")
         require(unique(record["testers"], known), "testers must be registered and unique")
+        require(all(state["roles"].get(t) in TESTER_ROLES for t in record["testers"]),
+                "testers must have role reviewer or verifiers")
         require(record["result"] in RESULTS, "unknown result")
         if record["pr"] is not None:
+            require(record["pr"] in state["owners"], "PR has no owner in this job")
             state["tests"][record["pr"]] = record
+        elif record["result"] != "PASS":
+            state["tests"] = {pr: t for pr, t in state["tests"].items() if t["head"] != record["head"]}
 
 
 def no_duplicates(pairs):
@@ -106,7 +117,7 @@ def replay(data, job):
     for line in data[:-1].split(b"\n"):
         try:
             record = json.loads(line.decode(), object_pairs_hook=no_duplicates)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise LogError("log: malformed record")
         apply(state, record, job)
         records.append(record)
@@ -127,17 +138,51 @@ def open_log(path, flags):
     return fd
 
 
+def lock(fd, mode, deadline=None):
+    deadline = time.monotonic() + LOCK_WAIT if deadline is None else deadline
+    while True:
+        try:
+            return fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            require(time.monotonic() < deadline, "pending/timeout waiting for a lock")
+            time.sleep(0.05)
+
+
 @contextlib.contextmanager
-def locked(job, exclusive=True, write=False):
+def directory_locked(job, deadline=None):
+    """Serialize owner assignment and merges. Take this before any job-log lock."""
+    fd = os.open(log_path(job).parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        lock(fd, fcntl.LOCK_EX, deadline)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def locked(job, exclusive=True, write=False, deadline=None):
     """Yield (fd, state, records) of a validated log while holding its lock."""
     fd = open_log(log_path(job), os.O_RDWR | os.O_APPEND if write else os.O_RDONLY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        lock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH, deadline)
         with os.fdopen(os.dup(fd), "rb") as stream:
             data = stream.read()
         yield (fd, *replay(data, job))
     finally:
         os.close(fd)
+
+
+def other_owner(job, repo, pr, deadline=None):
+    """Another job owning repo#pr, or None. Any unreadable sibling log fails closed."""
+    for path in sorted(log_path(job).parent.glob("*.jsonl")):
+        if path.stem == job:
+            continue
+        try:
+            with locked(path.stem, exclusive=False, deadline=deadline) as (_, state, _):
+                if (state["repo"] or "").lower() == repo.lower() and pr in state["owners"]:
+                    return path.stem
+        except (LogError, OSError) as exc:
+            raise LogError("log: cannot check sibling %s: %s" % (path, exc))
 
 
 def write(fd, record):
@@ -160,7 +205,7 @@ def start(job, lead, repo):
     path.parent.chmod(0o700)
     fd = open_log(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock(fd, fcntl.LOCK_EX)
         os.fchmod(fd, 0o600)
         write(fd, record)
     finally:
@@ -168,9 +213,14 @@ def start(job, lead, repo):
 
 
 def append(event, job, **fields):
-    with locked(job, write=True) as (fd, state, _):
+    deadline = time.monotonic() + LOCK_WAIT
+    guard = directory_locked(job, deadline) if event == "owner" else contextlib.nullcontext()
+    with guard, locked(job, write=True, deadline=deadline) as (fd, state, _):
         record = record_for(event, job, **fields)
         apply(state, record, job)
+        if event == "owner" and state["repo"]:
+            other = other_owner(job, state["repo"], fields["pr"], deadline)
+            require(not other, "job %s already owns this PR; resume that log" % other)
         write(fd, record)
 
 
@@ -206,8 +256,9 @@ def main(argv=None):
             start(job, **args)
         elif command == "show":
             with locked(job, exclusive=False) as (_, _, records):
-                for record in records:
-                    print(json.dumps(record, separators=(",", ":")))
+                pass
+            for record in records:  # unlocked: a stalled reader must not block writers
+                print(json.dumps(record, separators=(",", ":")))
         else:
             if command == "approve":
                 args["source"] = "chat"
