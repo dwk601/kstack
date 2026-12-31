@@ -145,6 +145,7 @@ class LogTests(unittest.TestCase):
 
         def contended(fd, record):
             self.blocked("decision", "job", "--by", "lead", "--text", "second")
+            os.lseek(fd, 0, os.SEEK_SET)  # append-only: the offset must not matter
             write(fd, record)
 
         with mock.patch.object(kl, "write", contended):

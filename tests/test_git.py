@@ -683,14 +683,19 @@ class GitScriptTests(unittest.TestCase):
                 self.assertTrue(file.is_file())
 
     def test_scratch_recheck_after_git_inspection(self):
-        artifact = self.repo / "owned-temp"
-        artifact.write_text("before")
-        digest = self.scratch_digest(artifact)
-        self.git_wrapper("if 'ls-files' in sys.argv:\n"
-                         "    open(" + repr(str(artifact)) + ", 'w').write('raced')\n")
-        self.delete_scratch(artifact, self.repo, digest,
-                 outcome="retained", contains="changed before unlink")
-        self.assertEqual(artifact.read_text(), "raced")
+        # An added entry is visible only to the second snapshot: nothing may be deleted first.
+        for changed in ("kept", "added"):
+            with self.subTest(changed=changed):
+                scratch = self.repo / ("owned-" + changed)
+                scratch.mkdir()
+                (scratch / "kept").write_text("before")
+                digest = self.scratch_digest(scratch)
+                self.git_wrapper("if 'ls-files' in sys.argv:\n"
+                                 "    open(" + repr(str(scratch / changed)) + ", 'w').write('raced')\n")
+                self.delete_scratch(scratch, self.repo, digest, outcome="retained",
+                                    contains="changed before unlink")
+                self.assertEqual((scratch / changed).read_text(), "raced")
+                self.assertTrue((scratch / "kept").exists())
 
     def test_scratch_ancestor_swap_cannot_escape(self):
         # Swapped after the last snapshot: the moved file survives. Swapped during
