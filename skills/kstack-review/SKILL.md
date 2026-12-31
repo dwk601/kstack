@@ -16,4 +16,4 @@ Trace callers/data/wire/flags/deps/config/shared state beyond diff. Prove safety
 
 Flag introduced workarounds that mask defects. For each test: would broken behavior fail and equivalent internals pass? Missing tests fail only for unproven behavior in repo-tested areas.
 
-Return `task/lane | base/head | PASS/FAIL/BLOCKED | evidence`. FAIL only proved issues grouped by cause: severity, file:line, criterion, proof, fix. Style never blocks.
+Return `task/lane | base/head | PASS/FAIL/BLOCKED | evidence`. FAIL only proved issues grouped by cause: severity, file:line, criterion, proof, fix. Review errors: BLOCKED; style never blocks.

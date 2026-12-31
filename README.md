@@ -21,7 +21,7 @@ npx skills remove -g kstack-execute kstack-debug kstack-eval kstack-improve ksta
 
 Keep `-y` when unattended. Old `roles.fixer` and `execution` entries are ignored.
 
-No harness is built in. Define each preset `cli` under `harnesses`; presets stay as they are:
+No harness is built in. Define each preset `cli` under `harnesses`; `pi` presets stay as they are:
 
 ```json
 {
@@ -35,7 +35,12 @@ No harness is built in. Define each preset `cli` under `harnesses`; presets stay
 }
 ```
 
-Likewise for `codex` and `claude`. Preset `args` now come last. Remove `harnesses.<name>.models` and move inline `custom` preset fields to `harnesses.<name>`. A harness without `kind` now uses `herdr pane run` (kind was inferred from the executable). Rerun the doctor and `python3 skills/kstack-setup/scripts/kstack-models validate`.
+`codex` and `claude` need entries too, with `kind` set to that name and these former shapes:
+
+- `codex -m {model} -c model_reasoning_effort={effort}`; oneshot `codex exec -m …`
+- `claude --model {model} --effort {effort}`; oneshot `claude -p --model …`
+
+Their preset `args` used to come before these (before `exec`/`-p`) and now come last, so move position-sensitive ones into both templates. Presets that overrode harness fields need their own harness. Remove `harnesses.<name>.models` and move inline `custom` preset fields to `harnesses.<name>`. A harness without `kind` now uses `herdr pane run` (kind was inferred from the executable). Rerun the doctor and `python3 skills/kstack-setup/scripts/kstack-models validate`.
 
 ## Use
 
