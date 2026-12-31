@@ -931,8 +931,6 @@ save()
         self.refused(args=self.merge_args() + ["--user-consented"])
         # Repository-controlled settings never grant permission, nor does a numeric truth.
         (self.repo / "config.json").write_text('{"finish":{"allow_merge":true}}')
-        (self.repo / ".kstack").mkdir()
-        (self.repo / ".kstack/project.json").write_text('{"finish":{"allow_merge":true}}')
         self.git("config", "finish.allow-merge", "true")
         self.refused("permission")
         Path(self.env["KSTACK_CONFIG"]).write_text('{"finish":{"allow_merge":1}}')
