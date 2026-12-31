@@ -35,9 +35,7 @@ BASE = {
         "workers": "builder",
         "reviewer": "checker",
         "verifiers": ["critic", "checker", "deep"],
-        "fixer": "builder",
     },
-    "execution": {"max_fails": 3},
     "finish": {"target": "pr-green", "max_fix_rounds": 3, "allow_merge": False, "allow_deploy": False},
 }
 
@@ -116,10 +114,30 @@ class ProblemsTest(unittest.TestCase):
                 self.assertEqual(km.problems(cfg(roles__plan_critic=value)), ["role plan_critic: " + reason])
 
     def test_other_roles_remain_required(self):
-        for role in ("planner", "workers", "reviewer", "verifiers", "fixer"):
+        for role in ("planner", "workers", "reviewer", "verifiers"):
             for value in (None, DELETE):
                 with self.subTest(role=role, value=value):
                     self.assertIn(f"role {role}: not set", km.problems(cfg(**{"roles__" + role: value})))
+
+    def test_legacy_fixer_ignored_and_not_dispatchable(self):
+        for legacy in ({"roles__fixer": "builder"}, {"roles__fixer": "nope"}, {"roles__fixer": ["x", 7]}):
+            with self.subTest(legacy=legacy):
+                c = cfg(**legacy)
+                self.assertEqual(km.problems(c), [])
+                shown = run_cli(c, "show")
+                self.assertNotIn("fixer", shown.stdout)
+                r = run_cli(c, "cmd", "fixer")
+                self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+                self.assertIn("invalid choice", r.stderr)
+
+    def test_config_without_execution_is_valid(self):
+        self.assertNotIn("execution", cfg())
+        for c in (cfg(), cfg(execution=5), cfg(execution={"max_fails": True})):
+            with self.subTest(execution=c.get("execution")):
+                self.assertEqual(km.problems(c), [])
+                r = run_cli(c, "validate")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("execution", run_cli(c, "show").stdout)
 
     def test_allow_flags_must_be_boolean_when_present(self):
         for key in ("allow_merge", "allow_deploy"):
@@ -133,8 +151,7 @@ class ProblemsTest(unittest.TestCase):
         self.assertEqual(km.problems(cfg(finish__allow_merge=DELETE, finish__allow_deploy=DELETE)), [])
 
     def test_counts_must_be_positive_non_boolean_ints(self):
-        for path, label in (("execution__max_fails", "execution.max_fails"),
-                            ("finish__max_fix_rounds", "finish.max_fix_rounds")):
+        for path, label in (("finish__max_fix_rounds", "finish.max_fix_rounds"),):
             msg = "%s: must be a positive integer" % label
             for bad in (True, False, 0, -1, 1.5, 2.0, "3", None, DELETE):
                 self.assertIn(msg, km.problems(cfg(**{path: bad})), (path, bad))
@@ -142,7 +159,7 @@ class ProblemsTest(unittest.TestCase):
                 self.assertEqual(km.problems(cfg(**{path: good})), [], (path, good))
 
     def test_malformed_sections_reported_without_exceptions(self):
-        for key in ("models", "roles", "execution", "finish"):
+        for key in ("models", "roles", "finish"):
             for bad in ([], "x", 3, True):
                 errs = km.problems(cfg(**{key: bad}))
                 self.assertIn("%s: must be an object" % key, errs, (key, bad))
@@ -159,14 +176,14 @@ class ProblemsTest(unittest.TestCase):
             errs = km.problems(cfg(roles__verifiers=bad))
             self.assertIn(msg, errs, bad)
         self.assertIn("role verifiers: not set", km.problems(cfg(roles__verifiers=[])))
-        for role in ("planner", "plan_critic", "workers", "reviewer", "fixer"):
+        for role in ("planner", "plan_critic", "workers", "reviewer"):
             for bad in (["builder"], ["builder", "builder2"], []):
                 self.assertIn("role %s: must be one preset name" % role,
                               km.problems(cfg(**{"roles__" + role: bad})), (role, bad))
         for bad in (7, True):
             self.assertIn("role workers: must be a preset name or a list of preset names",
                           km.problems(cfg(roles__workers=bad)), bad)
-        self.assertIn("role fixer: unknown model 'nope'", km.problems(cfg(roles__fixer="nope")))
+        self.assertIn("role reviewer: unknown model 'nope'", km.problems(cfg(roles__reviewer="nope")))
 
     def test_target_still_validated(self):
         for bad in ("shipped", "", None, True, 1, [], {}):
@@ -347,11 +364,10 @@ class CmdCliTest(unittest.TestCase):
         cases = [
             "[1, 2]", '"text"', "null",
             json.dumps(cfg(models=[])), json.dumps(cfg(roles="x")),
-            json.dumps(cfg(execution=5)), json.dumps(cfg(finish=[])),
+            json.dumps(cfg(finish=[])),
             json.dumps(cfg(models__critic="prov/critic-1")),
             json.dumps(cfg(roles__workers=[{"a": 1}])),
             json.dumps(cfg(finish__allow_merge="false")),
-            json.dumps(cfg(execution__max_fails=True)),
             json.dumps(cfg(finish__max_fix_rounds=0)),
         ]
         for text in cases:

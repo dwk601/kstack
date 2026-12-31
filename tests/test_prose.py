@@ -65,7 +65,7 @@ class ProseTests(unittest.TestCase):
         for path, text in self.docs.items():
             for section, key in re.findall(r'\b(finish|execution)\.([\w-]+)', text):
                 with self.subTest(path=path, section=section, key=key):
-                    self.assertIn(key, example[section])
+                    self.assertIn(key, example.get(section, {}))
 
     def test_missing_config_points_to_setup(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -48,11 +48,7 @@
     "verifiers": [
       "critic",
       "checker"
-    ],
-    "fixer": "builder"
-  },
-  "execution": {
-    "max_fails": 3
+    ]
   },
   "finish": {
     "target": "complete",

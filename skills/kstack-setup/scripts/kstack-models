@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROLES = ("planner", "plan_critic", "workers", "reviewer", "verifiers", "fixer")
+ROLES = ("planner", "plan_critic", "workers", "reviewer", "verifiers")
 OPTIONAL_ROLES = ("plan_critic",)
 BUILTIN = ("pi", "codex", "claude")
 RESERVED = BUILTIN + ("custom",)
@@ -109,7 +109,7 @@ def template_problems(label, spec, legacy=False):
 
 
 def problems(cfg):
-    out = ["%s: must be an object" % k for k in ("harnesses", "models", "roles", "execution", "finish")
+    out = ["%s: must be an object" % k for k in ("harnesses", "models", "roles", "finish")
            if k in cfg and not isinstance(cfg[k], dict)]
     harnesses = section(cfg, "harnesses")
     for name, h in harnesses.items():
@@ -163,8 +163,6 @@ def problems(cfg):
                 out.append(f"role {role}: not set")
             out += ["role %s: unknown model '%s'" % (role, n) for n in names if n not in models]
     finish = effective_finish(cfg)
-    if not positive_int(section(cfg, "execution").get("max_fails")):
-        out.append("execution.max_fails: must be a positive integer")
     if finish["target"] not in FINISH_TARGETS:
         out.append("finish.target: must be complete, pr-green, merged, or deployed")
     for key in ("max_fix_rounds", "watch_timeout_minutes"):
@@ -287,7 +285,6 @@ def main():
             for n in preset_names(cfg, role):
                 p = section(models, n) if isinstance(n, str) else {}
                 print("%-21s %-18s %-8s %s:%s" % (role, n, p.get("cli"), p.get("model"), p.get("effort")))
-        print("execution: %s" % json.dumps(cfg.get("execution", {})))
         print("finish: %s" % json.dumps(effective_finish(cfg)))
         return 0
     if a.action == "harnesses":
