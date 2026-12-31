@@ -431,38 +431,29 @@ def scratch_relative(path, root):
     raise Retained("scratch path not strictly contained in owned root")
 
 
-def directory_flags():
+@contextlib.contextmanager
+def pinned_directory(parts, parent=None):
+    """Yield an fd for `parts`, walked from the `parent` fd (else from parts[0]) without following links."""
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
         raise Failure("safe directory descriptors unavailable")
-    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-
-
-def open_relative(parent, parts):
-    fd = os.dup(parent)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if parent is None:
+        fd, parts = os.open(parts[0], flags), parts[1:]
+    else:
+        fd = os.dup(parent)
     try:
-        for part in parts:
-            child = os.open(part, directory_flags(), dir_fd=fd)
-            os.close(fd)
-            fd = child
-        return fd
-    except OSError as exc:
-        os.close(fd)
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise Retained("symlink or changed directory component") from exc
-        raise
-
-
-@contextlib.contextmanager
-def closing_fd(fd):
-    try:
+        try:
+            for part in parts:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise Retained("symlink or changed directory component") from exc
+            raise
         yield fd
     finally:
         os.close(fd)
-
-
-def open_directory(path):
-    with closing_fd(os.open(path.anchor, directory_flags())) as fd:
-        return open_relative(fd, path.parts[1:])
 
 
 def identity(info):
@@ -471,7 +462,7 @@ def identity(info):
 
 @contextlib.contextmanager
 def checked_directory(parent, name, expected, reason):
-    with closing_fd(open_relative(parent, (name,))) as fd:
+    with pinned_directory((name,), parent) as fd:
         if identity(os.fstat(fd)) != expected:
             raise Retained(reason)
         yield fd
@@ -512,7 +503,7 @@ def scratch_digest(args):
     path = scratch_entry(args.path)
     if not path_exists(path):
         return "absent", "scratch-path"
-    with closing_fd(open_directory(path.parent)) as parent:
+    with pinned_directory(path.parent.parts) as parent:
         return "done", scratch_snapshot(path, parent)[0]
 
 
@@ -574,10 +565,8 @@ def delete_scratch(args):
     path = root / relative
     with contextlib.ExitStack() as stack:
         try:
-            owned_fd = open_directory(root)
-            stack.callback(os.close, owned_fd)
-            parent = open_relative(owned_fd, relative.parts[:-1])
-            stack.callback(os.close, parent)
+            owned_fd = stack.enter_context(pinned_directory(root.parts))
+            parent = stack.enter_context(pinned_directory(relative.parts[:-1], owned_fd))
             os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             return "absent", "scratch-path"
@@ -593,8 +582,7 @@ def delete_scratch(args):
         unlink_snapshot(parent, path.name, records, identities)
         if identity(os.lstat(root)) != identity(os.fstat(owned_fd)):
             raise Retained("owned root changed during unlink")
-        checked_parent = open_relative(owned_fd, relative.parts[:-1])
-        stack.callback(os.close, checked_parent)
+        checked_parent = stack.enter_context(pinned_directory(relative.parts[:-1], owned_fd))
         if identity(os.fstat(checked_parent)) != identity(os.fstat(parent)):
             raise Retained("scratch ancestor changed during unlink")
         if path_exists(path):
