@@ -22,6 +22,7 @@ except ImportError:
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills/kstack-finish/scripts/kstack-git"
+LOG = ROOT / "skills/kstack-swarm/scripts/kstack-log"
 _loader = importlib.machinery.SourceFileLoader("kstack_git", str(SCRIPT))
 _spec = importlib.util.spec_from_loader("kstack_git", _loader)
 kg = importlib.util.module_from_spec(_spec)
@@ -949,11 +950,13 @@ class GitScriptTests(unittest.TestCase):
         self.assertTrue(path.exists())
 
     def fake_gh(self, head=None, merge=None, polls=1, initial="OPEN",
-                poll_head=None, poll_base=None, poll_state=None):
+                poll_head=None, poll_base=None, poll_state=None, base_sha=None,
+                base_name="main", repo="o/r"):
         self.gh_state = self.root / "gh-state.json"
         self.gh_state.write_text(json.dumps(dict(head=head or self.base, merge=merge or self.base,
                                                  polls=polls, state=initial, calls=[], requested=False,
-                                                 base="main", poll_head=poll_head,
+                                                 base=base_name, base_sha=base_sha or self.base, repo=repo,
+                                                 poll_head=poll_head,
                                                  poll_base=poll_base, poll_state=poll_state)))
         self.env["FAKE_GH_STATE"] = str(self.gh_state)
         executable = self.bin / "gh"
@@ -965,6 +968,20 @@ if sys.argv[1:3] == ['pr', 'merge']:
     assert '--delete-branch' not in sys.argv
     assert sys.argv[-2:] == ['--match-head-commit', s['head']]
     s['requested'] = True
+    # A concurrent log writer must be excluded while the merge is submitted.
+    import fcntl
+    path = pathlib.Path(os.environ['HOME'], '.local/state/kstack/job.jsonl')
+    if path.exists():
+        with path.open() as log:
+            try:
+                fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                s['locked'] = False
+            except BlockingIOError:
+                s['locked'] = True
+elif sys.argv[1:3] == ['api', 'graphql']:
+    print(json.dumps({'data': {'repository': {'nameWithOwner': s['repo'], 'pullRequest': {
+        'number': 7, 'state': s['state'], 'headRefOid': s['head'], 'baseRefName': s['base'],
+        'baseRef': {'target': {'oid': s['base_sha']}}}}}}))
 else:
     if s['requested']:
         s['polls'] -= 1
@@ -979,10 +996,189 @@ p.write_text(json.dumps(s))
 ''')
         executable.chmod(0o755)
 
+    def log(self, *args):
+        self.assertTrue(LOG.is_file(), "kstack-log helper absent")
+        result = subprocess.run([sys.executable, "-B", str(LOG), *map(str, args)], env=self.env,
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def agent(self, name, parent="lead", job="job"):
+        self.log("agent", job, "--id", name, "--parent", parent, "--role", "workers", "--task", "t")
+
+    def start_job(self, job="job", repo="o/r", owner=True, approve=(7,)):
+        self.log("start", job, "--lead", "lead", *(("--repo", repo) if repo else ()))
+        self.agent("owner", job=job)
+        self.agent("tester", job=job)
+        if owner:
+            self.log("owner", job, "--pr", "7", "--agent", "owner")
+        if approve:
+            self.log("approve", job, "--by", "lead", *[x for n in approve for x in ("--pr", n)])
+
+    def verdict(self, head=None, base_sha=None, result="PASS", testers=("tester",), job="job",
+                pr=7, base_ref="main"):
+        self.log("test", job, *(("--pr", pr) if pr else ()), "--head", head or self.base,
+                 "--base-ref", base_ref, "--base-sha", base_sha or self.base,
+                 *[x for t in testers for x in ("--tester", t)],
+                 "--result", result, "--evidence", "fixture checks")
+
+    def passed(self, head=None):
+        if not (Path(self.env["HOME"]) / ".local/state/kstack/job.jsonl").exists():
+            self.start_job()
+        self.verdict(head)
+
+    def merge_args(self, head=None, method="merge", job="job", actor="owner", repo="o/r"):
+        return ["merge-pr", "--job", job, "--actor", actor, "--repo", repo, "--pr", "7",
+                "--match-head", head or self.base, "--method", method, "--timeout-seconds", "2"]
+
     def merge_cli(self, *extra, outcome="done", contains=None, head=None, method="merge"):
-        return self.cli("merge-pr", "--pr", "7", "--match-head", head or self.base,
-                        "--method", method, "--timeout-seconds", "2", *extra,
-                        outcome=outcome, contains=contains)
+        args = self.merge_args(head, method)
+        return self.cli(*args, *extra, outcome=outcome, contains=contains)
+
+    def refused(self, contains=None, args=None, **kwargs):
+        """Refusal means zero submitted merges, checked before anything else."""
+        args = self.merge_args(**kwargs) if args is None else args
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), *args], cwd=self.repo,
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        calls = json.loads(self.gh_state.read_text())["calls"]
+        self.assertEqual([c for c in calls if c[:2] == ["pr", "merge"]], [], "merge was submitted")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        if contains:
+            self.assertIn(contains, result.stdout)
+
+    def allow_merge(self):
+        Path(self.env["KSTACK_CONFIG"]).write_text('{"finish":{"allow_merge":true}}')
+
+    def test_merge_requires_logged_pass_even_with_standing_permission(self):
+        self.fake_gh()
+        self.allow_merge()
+        self.refused(args=["merge-pr", "--pr", "7", "--match-head", self.base,
+                           "--method", "merge", "--timeout-seconds", "2"])
+        self.start_job()
+        self.refused("PASS")
+
+    def test_merge_cannot_use_bare_chat_flag(self):
+        self.fake_gh()
+        self.refused(args=["merge-pr", "--pr", "7", "--match-head", self.base, "--method", "merge",
+                           "--timeout-seconds", "2", "--user-consented"])
+        self.start_job(approve=())
+        self.verdict()
+        self.refused(args=self.merge_args() + ["--user-consented"])
+
+    def test_merge_requires_owner_and_approved_pr(self):
+        self.fake_gh()
+        self.start_job("unowned", owner=False)
+        self.verdict(job="unowned")
+        self.refused("owner", job="unowned")
+        self.start_job(approve=(8,))
+        self.verdict()
+        self.refused("permission")
+        self.assertEqual(json.loads(self.gh_state.read_text())["calls"], [])
+        self.allow_merge()
+        for actor in ("lead", "tester", "ghost"):
+            with self.subTest(actor=actor):
+                self.refused("owner", actor=actor)
+        self.assertEqual(json.loads(self.gh_state.read_text())["calls"], [])
+
+    def test_merge_rejects_cross_repo_same_pr(self):
+        self.fake_gh()
+        self.start_job()
+        self.verdict()
+        self.allow_merge()
+        self.refused("repository", repo="other/r")
+        self.start_job("local", repo=None)
+        self.verdict(job="local")
+        self.refused("repository", job="local")
+        self.fake_gh(repo="other/r")
+        self.refused("repository")
+
+    def test_merge_rejects_missing_failed_blocked_or_superseded_pass(self):
+        self.fake_gh()
+        self.start_job()
+        self.refused("PASS")
+        self.verdict(pr=8)
+        self.refused("PASS")
+        for result in ("FAIL", "BLOCKED"):
+            with self.subTest(result=result):
+                self.verdict(result=result)
+                self.refused("PASS")
+                self.verdict()
+                self.verdict(result=result)
+                self.refused("PASS")
+
+    def test_merge_rejects_stale_head_base_tip_and_retarget(self):
+        other = self.commit("moved", "moved tip")
+        self.start_job()
+        self.verdict()
+        self.fake_gh(head=other)
+        self.refused("PASS", head=other)  # proof is for the earlier head
+        self.refused("matched head")
+        self.fake_gh(base_sha=other)
+        self.refused("PASS")  # head unchanged, base tip advanced
+        self.fake_gh(base_name="release")
+        self.refused("PASS")
+
+    def test_merge_rejects_owner_author_and_owner_descendant_testers(self):
+        self.fake_gh()
+        self.start_job()
+        for name, parent in (("child", "owner"), ("grandchild", "child"), ("writer", "lead"),
+                             ("writerchild", "writer"), ("late", "lead")):
+            self.agent(name, parent)
+        self.log("author", "job", "--pr", "7", "--agent", "writer")
+        for testers in (("lead",), ("owner",), ("child",), ("grandchild",), ("writer",),
+                        ("writerchild",), ("tester", "grandchild")):
+            with self.subTest(testers=testers):
+                self.verdict(testers=testers)
+                self.refused("independent")
+        self.verdict(testers=("late",))
+        self.log("author", "job", "--pr", "7", "--agent", "late")
+        self.refused("independent")
+
+    def test_merge_accepts_independent_pass_and_pins_request(self):
+        self.fake_gh(polls=2)
+        self.start_job()
+        self.agent("second", "tester")
+        self.verdict(result="FAIL")
+        self.verdict(testers=("tester", "second"))
+        self.merge_cli(contains=self.base)
+        state = json.loads(self.gh_state.read_text())
+        self.assertEqual(state["calls"][0][:2], ["api", "graphql"])
+        self.assertIn("owner=o", state["calls"][0])
+        self.assertEqual([c for c in state["calls"] if c[:2] == ["pr", "merge"]], [
+            ["pr", "merge", "7", "--repo", "o/r", "--merge", "--match-head-commit", self.base]])
+        for call in state["calls"][2:]:
+            self.assertEqual(call[call.index("--repo") + 1], "o/r")
+        self.assertIs(state["locked"], True)
+        self.assertEqual(self.tip("origin/main"), self.base)
+
+    def test_merge_two_pr_queue_needs_fresh_proof_after_base_advance(self):
+        self.fake_gh()
+        self.start_job(approve=(7, 8))
+        self.agent("owner2")
+        self.log("owner", "job", "--pr", "8", "--agent", "owner2")
+        self.verdict()
+        self.verdict(pr=8)
+        eight = self.merge_args(actor="owner")
+        eight[eight.index("--pr") + 1] = "8"
+        self.refused("owner", args=eight)
+        self.merge_cli()
+        advanced = self.commit("advanced", "queue predecessor landed")
+        self.fake_gh(base_sha=advanced)
+        eight[eight.index("--actor") + 1] = "owner2"
+        self.refused("PASS", args=eight)
+
+    def test_log_local_test_cannot_authorize_pr(self):
+        self.fake_gh()
+        self.start_job()
+        self.verdict(pr=None)
+        self.refused("PASS")
+
+    def test_merge_rejects_corrupt_log_tail_after_pass(self):
+        self.fake_gh()
+        self.start_job()
+        self.verdict()
+        with (Path(self.env["HOME"]) / ".local/state/kstack/job.jsonl").open("a") as log:
+            log.write('{"v":1,"event":"test"')
+        self.refused("log")
 
     def test_merge_permission_refused_even_with_repo_config(self):
         self.fake_gh()
@@ -990,36 +1186,45 @@ p.write_text(json.dumps(s))
         (self.repo / ".kstack").mkdir()
         (self.repo / ".kstack/project.json").write_text('{"finish":{"allow_merge":true}}')
         self.git("config", "finish.allow-merge", "true")
+        self.start_job(approve=())
+        self.verdict()
         self.merge_cli(outcome="error", contains="permission")
         self.assertEqual(json.loads(self.gh_state.read_text())["calls"], [])
         Path(self.env["KSTACK_CONFIG"]).write_text('{"finish":{"allow_merge":1}}')
         self.merge_cli(outcome="error", contains="permission")
         self.assertEqual(json.loads(self.gh_state.read_text())["calls"], [])
 
-    def test_documented_merge_recipe_with_chat_consent(self):
+    def test_documented_merge_recipe_with_logged_approval(self):
         step = (ROOT / "skills/kstack-finish/SKILL.md").read_text().split("4. **Merge.**", 1)[1].split("\n", 1)[0]
         snippets = step.split("`")[1::2]
         recipe = next(code for code in snippets if code.startswith("kstack-git merge-pr "))
-        substitutions = {"N": "7", "<verified-head>": self.base, "<allowed-method>": "merge"}
+        substitutions = {"JOB": "job", "ID": "owner", "OWNER/REPO": "o/r", "N": "7",
+                         "<verified-head>": self.base, "<allowed-method>": "merge"}
         command = [substitutions.get(arg, arg) for arg in shlex.split(recipe)[1:]]
-        consent_flags = [code for code in snippets if code == "--user-consented"]
         self.fake_gh()
+        self.start_job(approve=())
+        self.verdict()
         self.cli(*command, "--timeout-seconds", "2", outcome="error", contains="permission")
         self.assertEqual(json.loads(self.gh_state.read_text())["calls"], [])
-        self.cli(*command, "--timeout-seconds", "2", *consent_flags, contains=self.base)
+        self.log("approve", "job", "--by", "lead", "--pr", "7")
+        self.cli(*command, "--timeout-seconds", "2", contains=self.base)
         self.assertTrue(json.loads(self.gh_state.read_text())["requested"])
 
-    def test_merge_user_consent_polling_and_no_delete_branch(self):
+    def test_merge_logged_approval_polling_and_no_delete_branch(self):
         self.fake_gh(polls=3)
-        self.merge_cli("--user-consented", contains=self.base)
+        self.passed()
+        self.merge_cli(contains=self.base)
         state = json.loads(self.gh_state.read_text())
         self.assertEqual(state["state"], "MERGED")
         merges = [c for c in state["calls"] if c[:2] == ["pr", "merge"]]
-        self.assertEqual(merges, [["pr", "merge", "7", "--merge", "--match-head-commit", self.base]])
+        self.assertEqual(merges, [["pr", "merge", "7", "--repo", "o/r", "--merge",
+                                   "--match-head-commit", self.base]])
         self.assertGreaterEqual(len(state["calls"]), 5)
         self.assertEqual(self.tip("origin/main"), self.base)
 
     def test_merge_user_config_resolution_and_boolean_true(self):
+        self.start_job(approve=())
+        self.verdict()
         for location in ("override", "xdg", "home"):
             with self.subTest(location=location):
                 self.fake_gh()
@@ -1037,14 +1242,16 @@ p.write_text(json.dumps(s))
     def test_merge_head_mismatch_refused(self):
         other = self.commit("head", "different head")
         self.fake_gh(head=other)
-        self.merge_cli("--user-consented", outcome="error", contains="matched head")
+        self.passed()
+        self.merge_cli(outcome="error", contains="matched head")
         self.assertFalse(json.loads(self.gh_state.read_text())["requested"])
 
     def test_merge_rejects_merged_and_closed_start_states(self):
         for state in ("MERGED", "CLOSED"):
             with self.subTest(state=state):
                 self.fake_gh(initial=state)
-                self.merge_cli("--user-consented", outcome="error", contains="not OPEN")
+                self.passed()
+                self.merge_cli(outcome="error", contains="not OPEN")
                 api = json.loads(self.gh_state.read_text())
                 self.assertFalse(api["requested"])
                 self.assertEqual(len(api["calls"]), 1)
@@ -1054,12 +1261,14 @@ p.write_text(json.dumps(s))
         for change in (dict(poll_head=changed), dict(poll_base="other-base")):
             with self.subTest(change=change):
                 self.fake_gh(**change)
-                self.merge_cli("--user-consented", outcome="error", contains="head/base changed")
+                self.passed()
+                self.merge_cli(outcome="error", contains="head/base changed")
                 self.assertTrue(json.loads(self.gh_state.read_text())["requested"])
 
     def test_merge_closed_during_poll_is_not_a_timeout(self):
         self.fake_gh(poll_state="CLOSED")
-        self.merge_cli("--user-consented", outcome="error", contains="closed without merge")
+        self.passed()
+        self.merge_cli(outcome="error", contains="closed without merge")
         self.assertEqual(len(json.loads(self.gh_state.read_text())["calls"]), 3)
 
     def test_negative_pr_merge_mappings_retain_unique_branch(self):
@@ -1082,12 +1291,14 @@ p.write_text(json.dumps(s))
 
     def test_merge_timeout_and_ancestry_failure(self):
         self.fake_gh(polls=100)
-        self.merge_cli("--user-consented", "--timeout-seconds", "0.2", outcome="error", contains="timeout")
+        self.passed()
+        self.merge_cli("--timeout-seconds", "0.2", outcome="error", contains="timeout")
         unmerged = self.commit("unmerged", "not on remote")
         self.fake_gh(merge=unmerged)
-        self.merge_cli("--user-consented", outcome="error", contains="merge SHA not on fetched base")
+        self.merge_cli(outcome="error", contains="merge SHA not on fetched base")
         self.fake_gh(head=unmerged)
-        self.merge_cli("--user-consented", head=unmerged, outcome="error", contains="verified head not on fetched base")
+        self.passed(unmerged)
+        self.merge_cli(head=unmerged, outcome="error", contains="verified head not on fetched base")
 
     def prepare_squash_delivery_with_worker(self):
         self.git("switch", "-c", "worker")
@@ -1152,7 +1363,8 @@ p.write_text(json.dumps(s))
         merge = self.tip()
         self.git("push", "origin", "main")
         self.fake_gh(head=tip, merge=merge)
-        self.merge_cli("--user-consented", head=tip, method="squash", contains=merge)
+        self.passed(tip)
+        self.merge_cli(head=tip, method="squash", contains=merge)
         self.fake_gh(head=tip, merge=merge, initial="MERGED")
         self.local_delete(expect=tip, extra=("--pr", "7"))
         self.assert_absent_ref()

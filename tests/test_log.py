@@ -1,0 +1,158 @@
+"""kstack-log: the append-only job decision log, isolated by HOME."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "skills/kstack-swarm/scripts/kstack-log"
+HEAD, BASE = "a" * 40, "b" * 40
+
+
+class LogTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="kstack-log-")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.env = dict(os.environ, HOME=str(self.home))
+        self.path = self.home / ".local/state/kstack/job.jsonl"
+
+    def popen(self, *args):
+        return subprocess.Popen([sys.executable, "-B", str(SCRIPT), *args], env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def log(self, *args, ok=True):
+        self.assertTrue(SCRIPT.is_file(), "kstack-log helper absent")
+        process = self.popen(*args)
+        out, err = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0 if ok else 2, str(args) + out + err)
+        self.assertNotIn("Traceback", err)
+        return out
+
+    def refused(self, *args):
+        before = self.path.read_bytes() if self.path.is_file() else None
+        self.log(*args, ok=False)
+        self.assertEqual(self.path.read_bytes() if self.path.is_file() else None, before, args)
+
+    def records(self):
+        return [json.loads(line) for line in self.log("show", "job").splitlines()]
+
+    def start(self):
+        self.log("start", "job", "--lead", "lead", "--repo", "o/r")
+
+    def agent(self, name, parent="lead"):
+        return ("agent", "job", "--id", name, "--parent", parent, "--role", "workers", "--task", "t")
+
+    def proof(self, *testers, **changes):
+        fields = dict(pr="1", head=HEAD, base_ref="main", base_sha=BASE, result="PASS", evidence="checks")
+        fields.update(changes)
+        args = ["test", "job"]
+        for key, value in fields.items():
+            if value is not None:
+                args += ["--" + key.replace("_", "-"), value]
+        for tester in testers:
+            args += ["--tester", tester]
+        return args
+
+    def test_log_registration_and_immutable_ownership(self):
+        self.refused("show", "job")
+        self.start()
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
+        self.refused("start", "job", "--lead", "other")
+        self.refused(*self.agent("child", parent="later"))  # no forward references or cycles
+        self.refused(*self.agent("self", parent="self"))
+        self.log(*self.agent("owner"))
+        self.log(*self.agent("helper", parent="owner"))
+        self.log(*self.agent("tester"))
+        self.refused(*self.agent("owner"))
+        self.refused(*self.agent("lead"))
+        self.refused("decision", "job", "--by", "ghost", "--text", "x")
+        self.refused("decision", "job", "--by", "lead", "--text", "")
+        self.log("decision", "job", "--by", "helper", "--text", "split")
+        self.refused("owner", "job", "--pr", "1", "--agent", "ghost")
+        self.refused("owner", "job", "--pr", "0", "--agent", "owner")
+        self.log("owner", "job", "--pr", "1", "--agent", "owner")
+        self.refused("owner", "job", "--pr", "1", "--agent", "tester")
+        self.refused("owner", "job", "--pr", "1", "--agent", "owner")
+        self.log("author", "job", "--pr", "1", "--agent", "helper")
+        self.refused("author", "job", "--pr", "1", "--agent", "ghost")
+        self.refused("approve", "job", "--by", "owner", "--pr", "1")
+        self.refused("approve", "job", "--by", "lead")
+        self.refused("approve", "job", "--by", "lead", "--pr", "1", "--pr", "1")
+        self.log("approve", "job", "--by", "lead", "--pr", "1", "--pr", "2")
+        self.refused("approve", "job", "--by", "lead", "--pr", "2")
+        self.refused("approve", "job", "--by", "lead", "--pr", "2", "--pr", "3")
+        self.log("approve", "job", "--by", "lead", "--pr", "3")
+        self.refused(*self.proof("ghost"))
+        self.refused(*self.proof())
+        self.refused(*self.proof("tester", head="abc"))
+        self.refused(*self.proof("tester", result="OK"))
+        self.log(*self.proof("tester"))
+        self.log(*self.proof("tester", pr=None))
+        records = self.records()
+        self.assertEqual([r["event"] for r in records],
+                         ["start", "agent", "agent", "agent", "decision", "owner", "author",
+                          "approve", "approve", "test", "test"])
+        self.assertEqual({r["job"] for r in records}, {"job"})
+        self.assertEqual({r["v"] for r in records}, {1})
+        self.assertEqual((records[7]["prs"], records[7]["source"]), ([1, 2], "chat"))
+        self.assertIsNone(records[-1]["pr"])
+
+    def test_log_concurrent_appends_are_complete_and_ordered(self):
+        self.assertTrue(SCRIPT.is_file(), "kstack-log helper absent")
+        self.start()
+        texts = ["note-%d-" % i + "x" * 20000 for i in range(12)]
+        writers = [self.popen("decision", "job", "--by", "lead", "--text", text) for text in texts]
+        for writer in writers:
+            out, err = writer.communicate(timeout=60)
+            self.assertEqual(writer.returncode, 0, out + err)
+        records = self.records()
+        self.assertEqual(sorted(r["text"] for r in records[1:]), sorted(texts))
+        self.assertEqual([r["at"] for r in records], sorted(r["at"] for r in records))
+
+    def test_log_rejects_unsafe_names_symlinks_and_corrupt_tail(self):
+        for name in ("", "..", "../x", "a/b", "/abs", "a.b", "-x", "x" * 65):
+            with self.subTest(name=name):
+                self.log("start", "--lead", "lead", "--", name, ok=False)
+        for bad in ("a/b", "", "x" * 65):
+            self.log("start", "job", "--lead", bad, ok=False)
+        for bad in ("norepo", "a/b/c", "o/..", ""):
+            self.log("start", "job", "--lead", "lead", "--repo", bad, ok=False)
+        self.assertFalse(self.path.exists())
+        self.start()
+        self.log(*self.agent("tester"))
+        self.log(*self.proof("tester"))
+        good = self.path.read_bytes()
+        last = json.loads(good.splitlines()[-1])
+        line = lambda **changes: json.dumps(dict(last, **changes)).encode() + b"\n"
+        tails = (b'{"v":1,"event":"te', good.splitlines()[-1], b"\n", b"not json\n", b"[]\n",
+                 line(v=True), line(v=2), line(job="other"), line(event="unknown"), line(pr=True),
+                 line(pr="1"), line(head="abc"), line(testers="tester"), line(extra=1),
+                 line(at="yesterday"), good.splitlines()[0] + b"\n",
+                 line()[:-2] + b',"result":"FAIL"}\n', b"\xff\n")
+        for tail in tails:
+            with self.subTest(tail=tail[:40]):
+                self.path.write_bytes(good + tail)
+                self.refused("show", "job")
+                self.refused("decision", "job", "--by", "lead", "--text", "x")
+        self.path.write_bytes(b"")
+        self.refused("show", "job")
+        target = self.home / "elsewhere"
+        target.write_bytes(good)
+        self.path.unlink()
+        self.path.symlink_to(target)
+        self.log("show", "job", ok=False)
+        self.log("decision", "job", "--by", "lead", "--text", "x", ok=False)
+        self.log("start", "job", "--lead", "lead", ok=False)
+        self.assertEqual(target.read_bytes(), good)
+        self.path.unlink()
+        os.mkfifo(str(self.path))
+        self.log("show", "job", ok=False)
+
+
+if __name__ == "__main__":
+    unittest.main()
