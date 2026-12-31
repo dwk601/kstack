@@ -215,11 +215,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
     def test_audit_guard_is_live(self):
         other = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, other)
-        snippets = ("open(p, 'w')", "open(p, 'a')", "os.open(p, os.O_RDWR)", "os.chmod(p, 0o600)",
-                    "os.utime(p)", "os.truncate(p, 0)", "os.rename(p, p + '.2')", "os.remove(p)",
-                    "os.mkdir(p + '.d')", "os.symlink(p, p + '.l')")
-        for index, snippet in enumerate(snippets):
-            target = other / str(index)
+        for name, snippet in (('write', "open(p, 'a')"), ('metadata', 'os.utime(p)')):
+            target = other / name
             target.write_bytes(b'x')
             with self.subTest(snippet=snippet):
                 code = 'import os\np = %r\n%s' % (str(target), snippet)

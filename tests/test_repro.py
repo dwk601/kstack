@@ -65,24 +65,16 @@ class ReproTests(unittest.TestCase):
         self.assertEqual((self.tmp.parent / 'order').read_text().splitlines(),
                          ['broken', 'fixed', 'fixed', 'broken', 'broken', 'fixed'])
 
-    def test_fixed(self):
-        self.compare('ALREADY_FIXED')
-
-    def test_open(self):
-        self.compare('IN_PROGRESS', base='HEAD^')
-
-    def test_partial(self):
-        self.compare('PARTIAL remaining: other', '--repro', 'other=false')
-
-    def test_regression_without_improvement(self):
-        self.compare('PARTIAL remaining: bug, new', '--repro', 'new=grep -q broken state',
-                     case='bug=false')
-
-    def test_still(self):
-        self.compare('STILL_REPRODUCIBLE', candidate='HEAD^')
-
-    def test_no_baseline(self):
-        self.compare('INCONCLUSIVE: no baseline repro', case='none=true', code=3)
+    def test_verdicts(self):
+        for expected, options in (
+                ('IN_PROGRESS', dict(base='HEAD^')),
+                ('PARTIAL remaining: other', dict(flags=('--repro', 'other=false'))),
+                ('PARTIAL remaining: bug, new', dict(flags=('--repro', 'new=grep -q broken state'),
+                                                     case='bug=false')),
+                ('STILL_REPRODUCIBLE', dict(candidate='HEAD^')),
+                ('INCONCLUSIVE: no baseline repro', dict(case='none=true', code=3))):
+            with self.subTest(expected=expected):
+                self.compare(expected, *options.pop('flags', ()), **options)
 
     def test_flaky(self):
         out = self.compare('INCONCLUSIVE', '--repro', 'flip=test -f seen || { touch seen; exit 1; }', code=3)

@@ -73,7 +73,7 @@ def resolve(cfg, p):
     if not isinstance(cli, str) or cli in RESERVED:
         return p
     spec = {k: v for k, v in section(section(cfg, "harnesses"), cli).items() if k in KEYS}
-    return {**spec, **p, "cli": "custom", "harness": cli}
+    return {**spec, **p, "cli": "custom"}
 
 
 def uses_effort(spec):
