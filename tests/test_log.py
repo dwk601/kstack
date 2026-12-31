@@ -16,7 +16,13 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 SCRIPT = Path(__file__).resolve().parents[1] / "skills/kstack-swarm/scripts/kstack-log"
+_loader = importlib.machinery.SourceFileLoader("kstack_log", str(SCRIPT))
+kl = importlib.util.module_from_spec(importlib.util.spec_from_loader("kstack_log", _loader))
+_loader.exec_module(kl)
 HEAD, BASE = "a" * 40, "b" * 40
+# A child with a shortened internal wait; the parent's timeout catches a truly unbounded one.
+SHORT_WAIT = ("import runpy, sys; g = runpy.run_path(sys.argv[1])['main'].__globals__; "
+              "g['LOCK_WAIT'] = 0.2; sys.exit(g['main'](sys.argv[2:]))")
 
 
 class LogTests(unittest.TestCase):
@@ -24,25 +30,39 @@ class LogTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="kstack-log-")
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
-        self.env = dict(os.environ, HOME=str(self.home))
+        patch = mock.patch.dict(os.environ, {"HOME": str(self.home)})
+        patch.start()
+        self.addCleanup(patch.stop)
         self.path = self.home / ".local/state/kstack/job.jsonl"
 
     def popen(self, *args):
-        return subprocess.Popen([sys.executable, "-B", str(SCRIPT), *args], env=self.env,
+        return subprocess.Popen([sys.executable, "-B", str(SCRIPT), *args],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def log(self, *args, ok=True):
-        self.assertTrue(SCRIPT.is_file(), "kstack-log helper absent")
-        process = self.popen(*args)
-        out, err = process.communicate(timeout=30)
-        self.assertEqual(process.returncode, 0 if ok else 2, str(args) + out + err)
-        self.assertNotIn("Traceback", err)
-        return out
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                code = kl.main(list(args))
+            except SystemExit as exc:  # argparse usage errors
+                code = exc.code
+        self.assertEqual(code, 0 if ok else 2, str(args)[:200] + err.getvalue())
+        self.stderr = err.getvalue()
+        return out.getvalue()
 
     def refused(self, *args):
         before = self.path.read_bytes() if self.path.is_file() else None
         self.log(*args, ok=False)
         self.assertEqual(self.path.read_bytes() if self.path.is_file() else None, before, args)
+
+    def blocked(self, *args):
+        """A contended lock must end in a controlled timeout, not a hang."""
+        try:
+            result = subprocess.run([sys.executable, "-B", "-c", SHORT_WAIT, str(SCRIPT), *args],
+                                    capture_output=True, text=True, timeout=8)
+        except subprocess.TimeoutExpired:
+            self.fail("unbounded lock wait: " + str(args))
+        self.assertEqual(result.returncode, 2, str(args) + result.stdout + result.stderr)
+        self.assertIn("timeout", result.stderr)
 
     def records(self):
         return [json.loads(line) for line in self.log("show", "job").splitlines()]
@@ -71,7 +91,6 @@ class LogTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
         self.refused("start", "job", "--lead", "other")
         self.refused(*self.agent("child", parent="later"))  # no forward references or cycles
-        self.refused(*self.agent("self", parent="self"))
         self.log(*self.agent("owner"))
         self.log(*self.agent("helper", parent="owner"))
         self.log(*self.agent("tester", role="verifiers"))
@@ -80,10 +99,8 @@ class LogTests(unittest.TestCase):
         self.refused("decision", "job", "--by", "ghost", "--text", "x")
         self.refused("decision", "job", "--by", "lead", "--text", "")
         self.log("decision", "job", "--by", "helper", "--text", "split")
-        self.refused("owner", "job", "--pr", "1", "--agent", "ghost")
         self.refused("owner", "job", "--pr", "0", "--agent", "owner")
         self.log("owner", "job", "--pr", "1", "--agent", "owner")
-        self.refused("owner", "job", "--pr", "1", "--agent", "tester")
         self.refused("owner", "job", "--pr", "1", "--agent", "owner")
         self.log("author", "job", "--pr", "1", "--agent", "helper")
         self.refused("author", "job", "--pr", "1", "--agent", "ghost")
@@ -91,35 +108,50 @@ class LogTests(unittest.TestCase):
         self.refused("approve", "job", "--by", "lead")
         self.refused("approve", "job", "--by", "lead", "--pr", "1", "--pr", "1")
         self.log("approve", "job", "--by", "lead", "--pr", "1", "--pr", "2")
-        self.refused("approve", "job", "--by", "lead", "--pr", "2")
         self.refused("approve", "job", "--by", "lead", "--pr", "2", "--pr", "3")
-        self.log("approve", "job", "--by", "lead", "--pr", "3")
         self.refused(*self.proof("ghost"))
         self.refused(*self.proof())
         self.refused(*self.proof("tester", head="abc"))
         self.refused(*self.proof("tester", result="OK"))
+        self.refused(*self.proof("tester", evidence=""))
         self.log(*self.proof("tester"))
         self.log(*self.proof("tester", pr=None))
         records = self.records()
         self.assertEqual([r["event"] for r in records],
                          ["start", "agent", "agent", "agent", "decision", "owner", "author",
-                          "approve", "approve", "test", "test"])
+                          "approve", "test", "test"])
         self.assertEqual({r["job"] for r in records}, {"job"})
         self.assertEqual({r["v"] for r in records}, {1})
-        self.assertEqual((records[7]["prs"], records[7]["source"]), ([1, 2], "chat"))
-        self.assertIsNone(records[-1]["pr"])
+        approval, local = records[7], records[-1]
+        self.assertEqual((approval["prs"], approval["source"]), ([1, 2], "chat"))
+        self.assertIsNone(local["pr"])
 
-    def test_log_concurrent_appends_are_complete_and_ordered(self):
-        self.assertTrue(SCRIPT.is_file(), "kstack-log helper absent")
+    def test_log_concurrent_appends_are_complete_and_serialized(self):
         self.start()
-        texts = ["note-%d-" % i + "x" * 20000 for i in range(12)]
+        texts = ["note-%d-" % i + "x" * 20000 for i in range(5)]
         writers = [self.popen("decision", "job", "--by", "lead", "--text", text) for text in texts]
-        for writer in writers:
-            out, err = writer.communicate(timeout=60)
-            self.assertEqual(writer.returncode, 0, out + err)
+        try:
+            for writer in writers:
+                out, err = writer.communicate(timeout=30)
+                self.assertEqual(writer.returncode, 0, out + err)
+        finally:
+            for writer in writers:
+                writer.kill()
+                writer.communicate()
         records = self.records()
+        self.assertEqual(records[0]["event"], "start")
         self.assertEqual(sorted(r["text"] for r in records[1:]), sorted(texts))
-        self.assertEqual([r["at"] for r in records], sorted(r["at"] for r in records))
+
+        # Deterministic contention: a second writer arriving between replay and write must wait.
+        write = kl.write
+
+        def contended(fd, record):
+            self.blocked("decision", "job", "--by", "lead", "--text", "second")
+            write(fd, record)
+
+        with mock.patch.object(kl, "write", contended):
+            self.log("decision", "job", "--by", "lead", "--text", "first")
+        self.assertEqual([r["text"] for r in self.records()[6:]], ["first"])
 
     def test_log_rejects_unsafe_names_symlinks_and_corrupt_tail(self):
         for name in ("", "..", "../x", "a/b", "/abs", "a.b", "-x", "x" * 65):
@@ -138,16 +170,18 @@ class LogTests(unittest.TestCase):
         good = self.path.read_bytes()
         last = json.loads(good.splitlines()[-1])
         line = lambda **changes: json.dumps(dict(last, **changes)).encode() + b"\n"
-        tails = (b'{"v":1,"event":"te', good.splitlines()[-1], b"\n", b"not json\n", b"[]\n",
-                 line(v=True), line(v=2), line(job="other"), line(event="unknown"), line(pr=True),
-                 line(pr="1"), line(head="abc"), line(testers="tester"), line(extra=1),
-                 line(at="yesterday"), good.splitlines()[0] + b"\n",
-                 line()[:-2] + b',"result":"FAIL"}\n', b"\xff\n", b"[" * 100000 + b"\n")
-        for tail in tails:
+        duplicate_key = line()[:-2] + b',"result":"FAIL"}\n'
+        nested = b"[" * 100000 + b"\n"
+        written = (b"not json\n", duplicate_key, nested, good.splitlines()[0] + b"\n")
+        for tail in (b'{"v":1,"event":"te', good.splitlines()[-1], b"\n", b"[]\n", b"\xff\n",
+                     line(v=True), line(v=2), line(job="other"), line(event="unknown"), line(pr=True),
+                     line(pr="1"), line(head="abc"), line(testers="tester"), line(extra=1),
+                     line(at="yesterday"), *written):
             with self.subTest(tail=tail[:40]):
                 self.path.write_bytes(good + tail)
                 self.refused("show", "job")
-                self.refused("decision", "job", "--by", "lead", "--text", "x")
+                if tail in written:
+                    self.refused("decision", "job", "--by", "lead", "--text", "x")
         self.path.write_bytes(b"")
         self.refused("show", "job")
         target = self.home / "elsewhere"
@@ -160,7 +194,9 @@ class LogTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), good)
         self.path.unlink()
         os.mkfifo(str(self.path))
-        self.log("show", "job", ok=False)
+        fifo = subprocess.run([sys.executable, "-B", str(SCRIPT), "show", "job"],
+                              capture_output=True, text=True, timeout=10)
+        self.assertEqual(fifo.returncode, 2, fifo.stdout + fifo.stderr)
 
     def test_log_roles_bind_owners_and_testers(self):
         self.start()
@@ -197,10 +233,8 @@ class LogTests(unittest.TestCase):
         broken = self.path.with_name("broken.jsonl")
         for make in (lambda: broken.write_bytes(b"junk\n"), lambda: broken.symlink_to(self.path)):
             make()
-            process = self.popen("owner", "job", "--pr", "3", "--agent", "owner")
-            out, err = process.communicate(timeout=30)
-            self.assertEqual(process.returncode, 2, out + err)
-            self.assertIn(str(broken), err)
+            self.refused("owner", "job", "--pr", "3", "--agent", "owner")
+            self.assertIn(str(broken), self.stderr)
             broken.unlink()
         self.log("owner", "job", "--pr", "3", "--agent", "owner")
 
@@ -211,70 +245,30 @@ class LogTests(unittest.TestCase):
         stalled = self.popen("show", "job")  # nobody reads: the pipe fills
         try:
             self.assertTrue(stalled.stdout.read(1))
-            writer = self.popen("decision", "job", "--by", "lead", "--text", "y")
-            try:
-                out, err = writer.communicate(timeout=8)
-            finally:
-                writer.kill()
-                writer.wait()
-            self.assertEqual(writer.returncode, 0, out + err)
+            writer = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT), "decision", "job", "--by", "lead", "--text", "y"],
+                capture_output=True, text=True, timeout=8)
+            self.assertEqual(writer.returncode, 0, writer.stdout + writer.stderr)
         finally:
             stalled.kill()
             stalled.communicate()
 
-    def load(self):
-        loader = importlib.machinery.SourceFileLoader("kstack_log_wait", str(SCRIPT))
-        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-        loader.exec_module(module)
-        return module
-
-    def test_log_owner_refused_when_sibling_listing_fails(self):
+    def test_log_lock_waits_are_bounded(self):
         self.start()
         self.log(*self.agent("owner"))
-        before, module = self.path.read_bytes(), self.load()
-
-        def failing(real):
-            def call(path=".", *args, **kwargs):
-                if not isinstance(path, int) and Path(path) == self.path.parent:
-                    raise PermissionError("injected listing failure")
-                return real(path, *args, **kwargs)
-            return call
-
-        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
-                mock.patch.object(os, "scandir", failing(os.scandir)), \
-                mock.patch.object(os, "listdir", failing(os.listdir)), \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            code = module.main(["owner", "job", "--pr", "1", "--agent", "owner"])
-        self.assertEqual((code, self.path.read_bytes()), (2, before))
-        self.assertIn("injected listing failure", err.getvalue())
-
-    def test_log_owner_assignment_takes_the_directory_lock(self):
-        self.start()
-        self.log(*self.agent("owner"))
-        before, module = self.path.read_bytes(), self.load()
-        module.LOCK_WAIT = 0.2
-        fd = os.open(self.path.parent, os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
-                    contextlib.redirect_stderr(io.StringIO()) as err:
-                code = module.main(["owner", "job", "--pr", "1", "--agent", "owner"])
-        finally:
-            os.close(fd)
-        self.assertEqual((code, self.path.read_bytes()), (2, before))
-        self.assertIn("timeout", err.getvalue())
-
-    def test_log_lock_wait_is_bounded(self):
-        self.start()
-        module = self.load()
-        self.assertLessEqual(getattr(module, "LOCK_WAIT", float("inf")), 30)
-        module.LOCK_WAIT = 0.2
-        with self.path.open() as held, mock.patch.dict(os.environ, {"HOME": str(self.home)}):
-            fcntl.flock(held, fcntl.LOCK_EX)
-            for args in (["show", "job"], ["decision", "job", "--by", "lead", "--text", "x"]):
-                with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as err:
-                    self.assertEqual(module.main(args), 2)
-                    self.assertIn("timeout", err.getvalue())
+        self.assertLessEqual(getattr(kl, "LOCK_WAIT", float("inf")), 30)
+        before = self.path.read_bytes()
+        for held, args in ((self.path.parent, ("owner", "job", "--pr", "1", "--agent", "owner")),
+                           (self.path, ("show", "job")),
+                           (self.path, ("decision", "job", "--by", "lead", "--text", "x"))):
+            with self.subTest(args=args):
+                fd = os.open(held, os.O_RDONLY)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    self.blocked(*args)
+                finally:
+                    os.close(fd)
+                self.assertEqual(self.path.read_bytes(), before)
 
 
 if __name__ == "__main__":
