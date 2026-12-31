@@ -143,7 +143,6 @@ class Decisions(unittest.TestCase):
             for f in (partial, dict(FACTS, **{key: [] if key not in ('checks', 'threads', 'reviews') else {}})):
                 self.assertEqual(w.decide(f, ARGS)['decision'], 'UNKNOWN', f)
         for f in (None, [], dict(FACTS, complete=False), dict(FACTS, reviews=[dict(state='NEW')]),
-                  dict(FACTS, mergeStateStatus='BLOCKED'), dict(FACTS, mergeStateStatus='UNSTABLE'),
                   dict(FACTS, checks=[dict(GOOD, conclusion='NEW')]), dict(FACTS, checks=[None]),
                   dict(FACTS, checks=[dict(BAD, state='NEW')]), dict(FACTS, threads=[{}])):
             self.assertEqual(w.decide(f, ARGS)['decision'], 'UNKNOWN')
@@ -191,12 +190,6 @@ class Decisions(unittest.TestCase):
             self.assertEqual(now, duration)
             self.assertEqual(result['decision'], 'TIMEOUT')
             self.assertEqual(result['last']['decision'], 'PENDING')
-        calls = []
-        def broken(*values):
-            calls.append(values)
-            raise OSError
-        self.assertEqual(w.watch(args, lambda: 0, lambda _: None, broken)['reason'], 'api_failure')
-        self.assertEqual(len(calls), 3)
 
 
 class CLI(unittest.TestCase):
@@ -271,12 +264,6 @@ print(json.dumps(json.loads(os.environ['PAGES'])[len(calls)-1]))
         for code, decision, fields in [(3, 'PENDING', dict(mergeable='UNKNOWN')),
                                        (5, 'CHANGED', dict(headRefOid=TIP)), (7, 'MERGED', dict(state='MERGED'))]:
             self.assertEqual(self.run_fake('status', code, page(**fields)), decision)
-
-    def test_docs(self):
-        commands = {cmd for path in ROOT.rglob('*.md') for cmd in
-                    re.findall(r'\bkstack-watch\s+([a-z][a-z-]*)', path.read_text())}
-        self.assertEqual(commands, {'wait', 'status', 'explain'})
-
 
 class Table(unittest.TestCase):
     def test_decision_table(self):

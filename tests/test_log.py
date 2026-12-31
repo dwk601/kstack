@@ -256,7 +256,6 @@ class LogTests(unittest.TestCase):
     def test_log_lock_waits_are_bounded(self):
         self.start()
         self.log(*self.agent("owner"))
-        self.assertLessEqual(getattr(kl, "LOCK_WAIT", float("inf")), 30)
         before = self.path.read_bytes()
         for held, args in ((self.path.parent, ("owner", "job", "--pr", "1", "--agent", "owner")),
                            (self.path, ("show", "job")),
@@ -269,6 +268,7 @@ class LogTests(unittest.TestCase):
                 finally:
                     os.close(fd)
                 self.assertEqual(self.path.read_bytes(), before)
+        self.assertLessEqual(getattr(kl, "LOCK_WAIT", float("inf")), 30)
 
 
 if __name__ == "__main__":
