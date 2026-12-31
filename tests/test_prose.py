@@ -14,11 +14,17 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS = ROOT / 'skills'
 HELPERS = {p.name: p for p in SKILLS.glob('*/scripts/*') if p.is_file()}
-ALIASES = {'kstack-models': 'MODELS', 'kstack-repro': 'REPRO', 'kstack-compare': 'c'}
+ALIASES = {'kstack-models': 'MODELS', 'kstack-repro': 'REPRO', 'kstack-compare': 'c', 'kstack-log': 'LOG'}
 RULES = {
     'kstack': ('never weaken them', 'Reviewers/verifiers leave source unchanged',
                'stop exact owned PIDs'),
     'kstack-setup': ('User owns choices: change only requested settings',),
+    'kstack-swarm': (
+        'never edits code', 'Testers never fix',
+        'never the lead, the owner, an author or a descendant of the owner or any author',
+        'Only the lead records approval, after the user approves the named PRs',
+        'identities are assertions, not authentication',
+    ),
     'kstack-finish': (
         'Merge: chat consent or user-config `finish.allow_merge=true`',
         'manual apply/deploy/migrations/dispatch: consent or user-config `finish.allow_deploy=true`',
@@ -46,7 +52,7 @@ class ProseTests(unittest.TestCase):
         cls.docs = {p: p.read_text() for p in ROOT.rglob('*.md')}
 
     def test_commands(self):
-        for suffix in ('models', 'watch', 'doctor', 'compare', 'repro', 'git'):
+        for suffix in ('models', 'watch', 'doctor', 'compare', 'repro', 'git', 'log'):
             name = 'kstack-' + suffix
             helper = HELPERS[name]
             help_text = subprocess.check_output([sys.executable, '-B', helper, '--help'], text=True)

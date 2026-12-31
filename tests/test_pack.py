@@ -11,7 +11,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 NAMES = {
-    "kstack", "kstack-setup", "kstack-plan", "kstack-execute", "kstack-finish",
+    "kstack", "kstack-setup", "kstack-plan", "kstack-swarm", "kstack-finish",
     "kstack-understand", "kstack-debug", "kstack-review", "kstack-verify",
     "kstack-perf", "kstack-improve", "kstack-eval", "kstack-no-comments",
 }
@@ -60,6 +60,12 @@ class SkillPackTests(unittest.TestCase):
             self.assertIn("[" + name + "](skills/" + name + "/SKILL.md)", readme)
         for path in [ROOT / "README.md", *(ROOT / "skills").rglob("*.md")]:
             text = path.read_text()
+            if path == ROOT / "README.md":
+                # The retired name is allowed only in the upgrade instructions.
+                current, _, upgrade = text.partition("\n## Upgrade\n")
+                self.assertIn("`npx skills remove -g kstack-execute`", upgrade)
+                upgrade, _, rest = upgrade.partition("\n## ")
+                text = current + upgrade.replace("kstack-execute", "") + rest
             for name in re.findall(r"\bkstack(?:-[a-z]+)*\b", text):
                 self.assertIn(name, NAMES | helpers, str(path))
             for ref in re.findall(r"\]\(([^)]+)\)", text):
@@ -88,11 +94,29 @@ class SkillPackTests(unittest.TestCase):
         self.assertTrue(harness.is_file())
         self.assertIn("`" + reference + "`", (directory / "SKILL.md").read_text())
 
-    def test_finish_and_execute_have_distinct_boundaries(self):
-        execute = (ROOT / "skills/kstack-execute/SKILL.md").read_text()
+    def test_swarm_roster_and_delivery_boundary(self):
+        self.assertFalse((ROOT / "skills/kstack-execute").exists())
+        swarm = (ROOT / "skills/kstack-swarm/SKILL.md").read_text()
         finish = (ROOT / "skills/kstack-finish/SKILL.md").read_text()
-        self.assertIn("Stop before publishing", execute)
+        for clause in ("Normal", "Autopilot-full", "Large/unusual", "never edits code",
+                       "Stop before publishing"):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, swarm)
+        self.assertIn("../kstack-swarm/SKILL.md", finish)
         self.assertIn("PR → green → merge → deploy → cleanup → local sync", finish)
+
+    def test_swarm_dispatch_and_log_exception(self):
+        router = (ROOT / "skills/kstack/SKILL.md").read_text()
+        self.assertIn("kstack-plan → kstack-swarm", router)
+        self.assertIn("only run file", router)
+        for retired in ("never spawn", "else work yourself"):
+            self.assertNotIn(retired, router)
+        reference = ROOT / "skills/kstack/references/dispatch.md"
+        paths = re.findall(r"`([^`]+/kstack-log)`", reference.read_text())
+        self.assertEqual(len(paths), 1)
+        self.assertEqual((reference.parent / paths[0]).resolve(),
+                         (ROOT / "skills/kstack-swarm/scripts/kstack-log").resolve())
+        self.assertIn("before starting", reference.read_text())
 
     def test_dispatch_models_path_resolves(self):
         reference = ROOT / "skills/kstack/references/dispatch.md"
