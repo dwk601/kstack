@@ -218,7 +218,7 @@ def snapshot(args, deadline, clock, read):
 
 def watch(args, clock=time.time, sleep=time.sleep, read=fetch):
     waiting = args.command == 'wait'
-    deadline = args.deadline if args.deadline is not None else clock() + (args.timeout_seconds or 60)
+    deadline = args.deadline if waiting else clock() + 60  # status is one bounded read
     last, delay, failures = None, 2, 0
     while clock() < deadline:
         try:
@@ -245,31 +245,24 @@ def watch(args, clock=time.time, sleep=time.sleep, read=fetch):
 
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('command', choices=('status', 'wait', 'explain'))
+    parser.add_argument('command', choices=('status', 'wait'))
     parser.add_argument('--repo', required=True)
     parser.add_argument('--pr', type=int, required=True)
     parser.add_argument('--expect-head', required=True, type=sha)
     parser.add_argument('--expect-base-ref', type=text)
     parser.add_argument('--expect-base-sha', type=sha)
     parser.add_argument('--expect-check', type=text, action='append', default=[])
-    budget = parser.add_mutually_exclusive_group()
-    budget.add_argument('--deadline', type=float)
-    budget.add_argument('--timeout-seconds', type=float)
+    parser.add_argument('--deadline', type=float)
     args = parser.parse_args()
     if args.pr <= 0 or not re.fullmatch(r'[\w.-]+/[\w.-]+', args.repo):
         parser.error('expected --repo owner/name and positive --pr')
-    limit = args.deadline if args.deadline is not None else args.timeout_seconds
-    if (args.command == 'wait') != (limit is not None):
-        parser.error('supply --deadline or --timeout-seconds for wait only')
-    if limit is not None and (not math.isfinite(limit) or limit <= 0):
+    if (args.command == 'wait') != (args.deadline is not None):
+        parser.error('supply --deadline for wait only')
+    if args.deadline is not None and (not math.isfinite(args.deadline) or args.deadline <= 0):
         parser.error('expected positive finite time')
     result = watch(args)
-    decision = result['decision']
-    if args.command == 'explain':
-        print(decision + ': ' + ', '.join(k + '=' + json.dumps(v) for k, v in result.items() if k != 'decision'))
-    else:
-        print(json.dumps(result, sort_keys=True))
-    return CODES[decision]
+    print(json.dumps(result, sort_keys=True))
+    return CODES[result['decision']]
 
 
 if __name__ == '__main__':

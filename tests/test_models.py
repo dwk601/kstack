@@ -35,9 +35,7 @@ BASE = {
         "workers": "builder",
         "reviewer": "checker",
         "verifiers": ["critic", "checker", "deep"],
-        "fixer": "builder",
     },
-    "execution": {"max_fails": 3},
     "finish": {"target": "pr-green", "max_fix_rounds": 3, "allow_merge": False, "allow_deploy": False},
 }
 
@@ -71,20 +69,17 @@ def run_cli(config, *args, env_extra=None):
 
 
 class ProblemsTest(unittest.TestCase):
-    def test_base_is_valid(self):
+    def test_base_and_example_configs_are_valid_with_safe_defaults(self):
         self.assertEqual(km.problems(cfg()), [])
-
-    def test_example_config_is_shape_valid(self):
-        example = SCRIPT.parent.parent / "references" / "config.example.json"
-        example_cfg = json.loads(example.read_text())
-        self.assertEqual(km.problems(example_cfg), [])
-        self.assertEqual(example_cfg["finish"]["target"], "complete")
-        self.assertEqual(example_cfg["finish"]["watch_timeout_minutes"], 30)
-        self.assertIs(example_cfg["finish"]["allow_merge"], False)
-        self.assertIs(example_cfg["finish"]["allow_deploy"], False)
-
-        self.assertIsNone(example_cfg["roles"]["plan_critic"])
-        self.assert_critic_disabled(example_cfg)
+        example = json.loads((SCRIPT.parent.parent / "references" / "config.example.json").read_text())
+        self.assertEqual(km.problems(example), [])
+        self.assertTrue(example.get("harnesses"))
+        finish = example["finish"]
+        self.assertEqual((finish["target"], finish["watch_timeout_minutes"]), ("complete", 30))
+        self.assertIs(finish["allow_merge"], False)
+        self.assertIs(finish["allow_deploy"], False)
+        self.assertIsNone(example["roles"]["plan_critic"])
+        self.assert_critic_disabled(example)
 
     def assert_critic_disabled(self, config, *args):
         r = run_cli(config, "cmd", "plan_critic", *args)
@@ -100,10 +95,11 @@ class ProblemsTest(unittest.TestCase):
                 r = run_cli(c, "validate")
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn("plan_critic           disabled", run_cli(c, "show").stdout.splitlines())
+                self.assert_critic_disabled(c)
                 self.assertEqual(run_cli(c, "cmd", "workers").stdout.strip(),
                                  "pi --model openai-codex/gpt-6.3-astra:low")
-                for args in ((), ("--oneshot",), ("--herdr", "c", "--pane", "p2")):
-                    self.assert_critic_disabled(c, *args)
+        for args in (("--oneshot",), ("--herdr", "c", "--pane", "p2")):
+            self.assert_critic_disabled(c, *args)
 
     def test_invalid_critic_is_not_disabled(self):
         for value in ("", False, 0, 7, {}, [], ["critic"], "missing"):
@@ -116,33 +112,53 @@ class ProblemsTest(unittest.TestCase):
                 self.assertEqual(km.problems(cfg(roles__plan_critic=value)), ["role plan_critic: " + reason])
 
     def test_other_roles_remain_required(self):
-        for role in ("planner", "workers", "reviewer", "verifiers", "fixer"):
+        for role in ("planner", "workers", "reviewer", "verifiers"):
             for value in (None, DELETE):
                 with self.subTest(role=role, value=value):
                     self.assertIn(f"role {role}: not set", km.problems(cfg(**{"roles__" + role: value})))
 
-    def test_allow_flags_must_be_boolean_when_present(self):
-        for key in ("allow_merge", "allow_deploy"):
-            for bad in ("false", "true", 0, 1, None, [], {}):
-                errs = km.problems(cfg(**{"finish__" + key: bad}))
-                self.assertIn("finish.%s: must be true or false" % key, errs, (key, bad))
-            for good in (True, False):
-                self.assertEqual(km.problems(cfg(**{"finish__" + key: good})), [])
+    def test_legacy_fixer_ignored_and_not_dispatchable(self):
+        for legacy in ({"roles__fixer": "builder"}, {"roles__fixer": "nope"}, {"roles__fixer": ["x", 7]}):
+            with self.subTest(legacy=legacy):
+                c = cfg(**legacy)
+                self.assertEqual(km.problems(c), [])
+                shown = run_cli(c, "show")
+                self.assertNotIn("fixer", shown.stdout)
+                r = run_cli(c, "cmd", "fixer")
+                self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+                self.assertIn("invalid choice", r.stderr)
 
-    def test_allow_flags_missing_is_fine(self):
-        self.assertEqual(km.problems(cfg(finish__allow_merge=DELETE, finish__allow_deploy=DELETE)), [])
+    def test_config_without_execution_is_valid(self):
+        self.assertNotIn("execution", cfg())
+        for c in (cfg(), cfg(execution=5), cfg(execution={"max_fails": True})):
+            with self.subTest(execution=c.get("execution")):
+                self.assertEqual(km.problems(c), [])
+                r = run_cli(c, "validate")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("execution", run_cli(c, "show").stdout)
 
-    def test_counts_must_be_positive_non_boolean_ints(self):
-        for path, label in (("execution__max_fails", "execution.max_fails"),
-                            ("finish__max_fix_rounds", "finish.max_fix_rounds")):
-            msg = "%s: must be a positive integer" % label
-            for bad in (True, False, 0, -1, 1.5, 2.0, "3", None, DELETE):
-                self.assertIn(msg, km.problems(cfg(**{path: bad})), (path, bad))
-            for good in (1, 3, 50):
-                self.assertEqual(km.problems(cfg(**{path: good})), [], (path, good))
+    def test_finish_values(self):
+        positive = "must be a positive integer"
+        for key, bad, good, message in (
+                ("allow_merge", ("false", "true", 0, 1, None, [], {}), (True, False, DELETE),
+                 "must be true or false"),
+                ("allow_deploy", ("false", "true", 0, 1, None, [], {}), (True, False, DELETE),
+                 "must be true or false"),
+                ("max_fix_rounds", (True, False, 0, -1, 1.5, 2.0, "3", None, DELETE), (1, 3, 50), positive),
+                ("watch_timeout_minutes", (True, False, 0, -1, 1.5, 2.0, "30", None, [], {}),
+                 (DELETE, 1, 30, 120), positive),
+                ("target", ("shipped", "", None, True, 1, [], {}),
+                 ("complete", "pr-green", "merged", "deployed", DELETE),
+                 "must be complete, pr-green, merged, or deployed")):
+            for value in bad:
+                with self.subTest(key=key, bad=value):
+                    self.assertIn("finish.%s: %s" % (key, message), km.problems(cfg(**{"finish__" + key: value})))
+            for value in good:
+                with self.subTest(key=key, good=value):
+                    self.assertEqual(km.problems(cfg(**{"finish__" + key: value})), [])
 
     def test_malformed_sections_reported_without_exceptions(self):
-        for key in ("models", "roles", "execution", "finish"):
+        for key in ("models", "roles", "finish"):
             for bad in ([], "x", 3, True):
                 errs = km.problems(cfg(**{key: bad}))
                 self.assertIn("%s: must be an object" % key, errs, (key, bad))
@@ -159,54 +175,14 @@ class ProblemsTest(unittest.TestCase):
             errs = km.problems(cfg(roles__verifiers=bad))
             self.assertIn(msg, errs, bad)
         self.assertIn("role verifiers: not set", km.problems(cfg(roles__verifiers=[])))
-        for role in ("planner", "plan_critic", "workers", "reviewer", "fixer"):
+        for role in ("planner", "plan_critic", "workers", "reviewer"):
             for bad in (["builder"], ["builder", "builder2"], []):
                 self.assertIn("role %s: must be one preset name" % role,
                               km.problems(cfg(**{"roles__" + role: bad})), (role, bad))
         for bad in (7, True):
             self.assertIn("role workers: must be a preset name or a list of preset names",
                           km.problems(cfg(roles__workers=bad)), bad)
-        self.assertIn("role fixer: unknown model 'nope'", km.problems(cfg(roles__fixer="nope")))
-
-    def test_target_still_validated(self):
-        for bad in ("shipped", "", None, True, 1, [], {}):
-            with self.subTest(target=bad):
-                self.assertIn("finish.target: must be complete, pr-green, merged, or deployed",
-                              km.problems(cfg(finish__target=bad)))
-        self.assertEqual(km.problems(cfg(finish__target=DELETE)), [])
-
-    def test_complete_and_each_legacy_target_accepted(self):
-        for target in ("complete", "pr-green", "merged", "deployed"):
-            with self.subTest(target=target):
-                c = cfg(finish__target=target)
-                self.assertEqual(km.problems(c), [])
-                self.assertEqual(run_cli(c, "validate").returncode, 0)
-
-    def test_watch_timeout_optional_positive_non_boolean_integer(self):
-        msg = "finish.watch_timeout_minutes: must be a positive integer"
-        for bad in (True, False, 0, -1, 1.5, 2.0, "30", None, [], {}):
-            with self.subTest(timeout=bad):
-                c = cfg(finish__watch_timeout_minutes=bad)
-                self.assertIn(msg, km.problems(c))
-                r = run_cli(c, "validate")
-                self.assertEqual(r.returncode, 1)
-                self.assertIn(msg, r.stderr)
-        for good in (DELETE, 1, 30, 120):
-            self.assertEqual(km.problems(cfg(finish__watch_timeout_minutes=good)), [])
-
-    def test_effective_defaults_do_not_mutate_or_grant_permissions(self):
-        c = cfg(finish__target=DELETE, finish__allow_merge=DELETE, finish__allow_deploy=DELETE)
-        original = copy.deepcopy(c)
-        finish = km.effective_finish(c)
-        self.assertEqual(finish["target"], "complete")
-        self.assertEqual(finish["watch_timeout_minutes"], 30)
-        self.assertIs(finish["allow_merge"], False)
-        self.assertIs(finish["allow_deploy"], False)
-        self.assertEqual(c, original)
-        self.assertEqual(km.effective_finish({}), {
-            "target": "complete", "watch_timeout_minutes": 30,
-            "allow_merge": False, "allow_deploy": False,
-        })
+        self.assertIn("role reviewer: unknown model 'nope'", km.problems(cfg(roles__reviewer="nope")))
 
     def test_existing_preset_checks_kept(self):
         errs = km.problems(cfg(models__builder={"cli": "bash", "model": "", "effort": "huge", "args": "x"}))
@@ -219,23 +195,20 @@ class ProblemsTest(unittest.TestCase):
 
 
 class ArgvTest(unittest.TestCase):
-    def test_pi_interactive_and_oneshot(self):
-        p = BASE["models"]["builder2"]
-        self.assertEqual(km.argv(p), ["pi", "--model", "prov/builder-2:low", "--tools", "read"])
-        self.assertEqual(km.argv(p, oneshot=True),
-                         ["pi", "-p", "--no-session", "--model", "prov/builder-2:low", "--tools", "read"])
-
-    def test_codex_args_before_exec(self):
-        p = BASE["models"]["deep"]
-        self.assertEqual(km.argv(p), ["codex", "--search", "-m", "gpt-deep", "-c", "model_reasoning_effort=high"])
-        self.assertEqual(km.argv(p, oneshot=True),
-                         ["codex", "--search", "exec", "-m", "gpt-deep", "-c", "model_reasoning_effort=high"])
-
-    def test_claude_interactive_and_oneshot(self):
-        p = {"cli": "claude", "model": "opus", "effort": "high", "args": ["--allowedTools", "Read"]}
-        self.assertEqual(km.argv(p), ["claude", "--allowedTools", "Read", "--model", "opus", "--effort", "high"])
-        self.assertEqual(km.argv(p, oneshot=True),
-                         ["claude", "--allowedTools", "Read", "-p", "--model", "opus", "--effort", "high"])
+    def test_builtin_cli_forms_keep_configured_ids(self):
+        claude = {"cli": "claude", "model": "opus", "effort": "high", "args": ["--allowedTools", "Read"]}
+        for preset, interactive, oneshot in (
+                (BASE["models"]["builder2"], "pi --model prov/builder-2:low --tools read",
+                 "pi -p --no-session --model prov/builder-2:low --tools read"),
+                (BASE["models"]["deep"], "codex --search -m gpt-deep -c model_reasoning_effort=high",
+                 "codex --search exec -m gpt-deep -c model_reasoning_effort=high"),
+                (claude, "claude --allowedTools Read --model opus --effort high",
+                 "claude --allowedTools Read -p --model opus --effort high"),
+                ({"cli": "pi", "model": "OpenAI/GPT-X", "effort": "high"}, "pi --model OpenAI/GPT-X:high",
+                 "pi -p --no-session --model OpenAI/GPT-X:high")):
+            with self.subTest(model=preset["model"]):
+                self.assertEqual(km.argv(preset), interactive.split())
+                self.assertEqual(km.argv(preset, oneshot=True), oneshot.split())
 
     def test_custom_templates_fill_model_and_effort(self):
         p = {"cli": "custom", "model": "m-1", "effort": "low", "kind": "opencode",
@@ -249,23 +222,16 @@ class ArgvTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             km.argv(p, oneshot=True)
 
-    def test_configured_ids_never_rewritten(self):
-        p = {"cli": "pi", "model": "OpenAI/GPT-X", "effort": "high"}
-        self.assertEqual(km.argv(p), ["pi", "--model", "OpenAI/GPT-X:high"])
-
-
 class MoreAgentsTest(unittest.TestCase):
     CUSTOM = {"cli": "custom", "model": "m", "effort": "low", "kind": "opencode",
               "command": ["opencode", "-m", "{model}"], "oneshot": ["opencode", "run", "-m", "{model}"]}
 
-    def test_claude_and_custom_presets_validate(self):
-        c = cfg(models__critic={"cli": "claude", "model": "opus", "effort": "max"},
-                models__checker=self.CUSTOM)
-        self.assertEqual(km.problems(c), [])
-
     def test_claude_effort_validated(self):
         errs = km.problems(cfg(models__critic={"cli": "claude", "model": "opus", "effort": "off"}))
         self.assertIn("model critic: effort must be one of %s" % ", ".join(km.CLAUDE_EFFORTS), errs)
+        c = cfg(models__critic={"cli": "claude", "model": "opus", "effort": "max"},
+                models__checker=self.CUSTOM)
+        self.assertEqual(km.problems(c), [])
 
     def test_custom_shape_validated(self):
         bad = dict(self.CUSTOM, command=[], oneshot="x", args=["--yolo"], kind=3)
@@ -302,36 +268,36 @@ class CmdCliTest(unittest.TestCase):
         line = next(line for line in r.stdout.splitlines() if line.startswith("finish: "))
         return json.loads(line[len("finish: "):])
 
-    def test_show_reports_missing_target_and_timeout_defaults(self):
-        c = cfg(finish__target=DELETE, finish__allow_merge=DELETE, finish__allow_deploy=DELETE)
-        self.assertEqual(km.problems(c), [])
+    def test_show_reports_safe_defaults_and_keeps_explicit_values(self):
+        defaults = {"target": "complete", "watch_timeout_minutes": 30,
+                    "allow_merge": False, "allow_deploy": False}
+        c = cfg(finish__target=DELETE, finish__allow_merge=DELETE, finish__allow_deploy=DELETE,
+                finish__max_fix_rounds=3)
+        original = copy.deepcopy(c)
+        self.assertEqual(km.effective_finish(c), dict(defaults, max_fix_rounds=3))
+        self.assertEqual(c, original)
         self.assertEqual(run_cli(c, "validate").returncode, 0)
-        finish = self.shown_finish(c)
-        self.assertEqual(finish["target"], "complete")
-        self.assertEqual(finish["watch_timeout_minutes"], 30)
-        self.assertIs(finish["allow_merge"], False)
-        self.assertIs(finish["allow_deploy"], False)
-        self.assertEqual(self.shown_finish({})["target"], "complete")
-        self.assertIs(self.shown_finish({})["allow_merge"], False)
-        self.assertIs(self.shown_finish({})["allow_deploy"], False)
-
-    def test_show_keeps_explicit_targets_permissions_and_timeout(self):
-        for target in ("complete", "pr-green", "merged", "deployed"):
+        self.assertEqual(self.shown_finish({}), defaults)
+        for target, merge, deploy in (("complete", True, False), ("pr-green", True, False),
+                                      ("merged", True, False), ("deployed", False, True)):
             with self.subTest(target=target):
-                c = cfg(finish__target=target, finish__allow_merge=True,
-                        finish__allow_deploy=False, finish__watch_timeout_minutes=7)
-                finish = self.shown_finish(c)
-                self.assertEqual(finish, c["finish"])
-        self.assertIs(self.shown_finish(cfg(finish__allow_deploy=True))["allow_deploy"], True)
+                c = cfg(finish__target=target, finish__allow_merge=merge,
+                        finish__allow_deploy=deploy, finish__watch_timeout_minutes=7)
+                self.assertEqual(self.shown_finish(c), c["finish"])
 
-    def test_workers_use_one_preset(self):
-        out = [run_cli(cfg(), "cmd", "workers", "--index", str(i)).stdout.strip() for i in range(3)]
-        self.assertEqual(out, ["pi --model prov/builder-1:medium"] * 3)
+    def test_single_preset_roles_ignore_the_index(self):
+        for role, config, command in (
+                ("workers", cfg(), "pi --model prov/builder-1:medium"),
+                ("verifiers", cfg(roles__verifiers="critic"), "pi --model prov/critic-1:high")):
+            with self.subTest(role=role):
+                out = [run_cli(config, "cmd", role, "--index", str(i)).stdout.strip() for i in (0, 2)]
+                self.assertEqual(out, [command] * 2)
 
     def test_verifier_lanes_rotate_across_pool_no_cap(self):
-        out = [run_cli(cfg(), "cmd", "verifiers", "--index", str(i)).stdout.strip() for i in range(3)]
+        out = [run_cli(cfg(), "cmd", "verifiers", "--index", str(i)).stdout.strip() for i in range(4)]
         self.assertEqual(out, ["pi --model prov/critic-1:high", "pi --model prov/checker-1:high",
-                               "codex --search -m gpt-deep -c model_reasoning_effort=high"])
+                               "codex --search -m gpt-deep -c model_reasoning_effort=high",
+                               "pi --model prov/critic-1:high"])
 
     def test_oneshot_and_herdr_forms(self):
         r = run_cli(cfg(), "cmd", "planner", "--oneshot")
@@ -347,11 +313,10 @@ class CmdCliTest(unittest.TestCase):
         cases = [
             "[1, 2]", '"text"', "null",
             json.dumps(cfg(models=[])), json.dumps(cfg(roles="x")),
-            json.dumps(cfg(execution=5)), json.dumps(cfg(finish=[])),
+            json.dumps(cfg(finish=[])),
             json.dumps(cfg(models__critic="prov/critic-1")),
             json.dumps(cfg(roles__workers=[{"a": 1}])),
             json.dumps(cfg(finish__allow_merge="false")),
-            json.dumps(cfg(execution__max_fails=True)),
             json.dumps(cfg(finish__max_fix_rounds=0)),
         ]
         for text in cases:
@@ -364,18 +329,21 @@ class CmdCliTest(unittest.TestCase):
 
 
 class SharedModelTest(unittest.TestCase):
-    def test_same_model_configs_are_valid_and_silent(self):
+    def test_same_model_and_single_verifier_configs_are_valid_and_silent(self):
         c = cfg(roles__plan_critic="deep", roles__reviewer="builder", roles__verifiers=["critic", "critic"])
-        self.assertEqual(km.problems(c), [])
-        r = run_cli(c, "validate")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("warning:", r.stdout)
+        for config in (c, cfg(roles__verifiers=["critic"])):
+            self.assertEqual(km.problems(config), [])
+            r = run_cli(config, "validate")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("warning:", r.stdout)
 
-    def test_single_verifier_is_allowed(self):
-        c = cfg(roles__verifiers=["critic"])
-        self.assertEqual(km.problems(c), [])
-        out = [run_cli(c, "cmd", "verifiers", "--index", str(i)).stdout.strip() for i in range(2)]
-        self.assertEqual(out, ["pi --model prov/critic-1:high"] * 2)
+
+def fake_executable(directory, name, body):
+    """Put an sh script first on PATH."""
+    path = Path(directory) / name
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+    return {"PATH": "%s%s%s" % (directory, os.pathsep, os.environ.get("PATH", ""))}
 
 
 PI_LISTING = ("provider      model           context\n"
@@ -427,27 +395,19 @@ class AvailabilityTest(unittest.TestCase):
         self.assertEqual(bad, ["model critic: prov/ghost-9 not in `pi --list-models`"])
         self.assertEqual(notes, [])
 
-    def assert_unavailable(self, side_effect=None, return_value=None, expect=""):
-        with mock.patch.object(km.subprocess, "run", side_effect=side_effect, return_value=return_value):
-            bad, notes = km.availability(self.pi_only())
-        self.assertEqual(bad, [])
-        self.assertEqual(len(notes), 1, notes)
-        self.assertIn(expect, notes[0])
-        self.assertIn("pi presets not checked", notes[0])
-
-    def test_pi_nonzero_exit_is_unavailable_not_invalid(self):
-        self.assert_unavailable(return_value=completed(rc=2, out="", err="boom\nauth missing"),
-                                expect="exited 2: auth missing")
-
-    def test_pi_timeout_is_unavailable_not_invalid(self):
-        self.assert_unavailable(side_effect=subprocess.TimeoutExpired(["pi"], km.PI_LIST_TIMEOUT),
-                                expect="timed out after %ss" % km.PI_LIST_TIMEOUT)
-
-    def test_pi_oserror_is_unavailable_not_invalid(self):
-        self.assert_unavailable(side_effect=PermissionError(13, "Permission denied"), expect="could not run")
-
-    def test_pi_empty_listing_is_unavailable_not_invalid(self):
-        self.assert_unavailable(return_value=completed(out="provider model context\n"), expect="listed no models")
+    def test_pi_listing_failures_are_unavailable_not_invalid(self):
+        for outcome, expect in (
+                (completed(rc=2, out="", err="boom\nauth missing"), "exited 2: auth missing"),
+                (subprocess.TimeoutExpired(["pi"], km.PI_LIST_TIMEOUT),
+                 "timed out after %ss" % km.PI_LIST_TIMEOUT),
+                (PermissionError(13, "Permission denied"), "could not run"),
+                (completed(out="provider model context\n"), "listed no models")):
+            with self.subTest(expect=expect):
+                with mock.patch.object(km.subprocess, "run", side_effect=[outcome]):
+                    bad, notes = km.availability(self.pi_only())
+                self.assertEqual((bad, len(notes)), ([], 1), notes)
+                self.assertIn(expect, notes[0])
+                self.assertIn("pi presets not checked", notes[0])
 
     def test_pi_not_installed(self):
         with mock.patch.object(km.shutil, "which", return_value=None), \
@@ -486,15 +446,9 @@ class AvailabilityTest(unittest.TestCase):
 class ValidateCheckCliTest(unittest.TestCase):
     """End-to-end validate --check with a fake `pi` on PATH (no real model calls)."""
 
-    def fake_pi(self, d, body):
-        path = Path(d) / "pi"
-        path.write_text("#!/bin/sh\n" + body)
-        path.chmod(0o755)
-        return {"PATH": "%s%s%s" % (d, os.pathsep, os.environ.get("PATH", ""))}
-
     def test_failing_pi_warns_and_passes(self):
         with tempfile.TemporaryDirectory() as d:
-            r = run_cli(cfg(), "validate", "--check", env_extra=self.fake_pi(d, "echo nope >&2\nexit 3\n"))
+            r = run_cli(cfg(), "validate", "--check", env_extra=fake_executable(d, "pi", "echo nope >&2\nexit 3\n"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("warning: `pi --list-models` exited 3: nope; pi presets not checked", r.stdout)
         self.assertNotIn("not in `pi --list-models`", r.stdout + r.stderr)
@@ -503,7 +457,7 @@ class ValidateCheckCliTest(unittest.TestCase):
         c = cfg(models__critic__model="prov/ghost-9")
         listing = PI_LISTING.replace("\n", "\\n")
         with tempfile.TemporaryDirectory() as d:
-            r = run_cli(c, "validate", "--check", env_extra=self.fake_pi(d, "printf '%s'\n" % listing))
+            r = run_cli(c, "validate", "--check", env_extra=fake_executable(d, "pi", "printf '%s'\n" % listing))
         self.assertEqual(r.returncode, 1)
         self.assertIn("model critic: prov/ghost-9 not in `pi --list-models`", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
@@ -527,11 +481,9 @@ def harness_cfg(**changes):
 
 
 class AnyHarnessTest(unittest.TestCase):
-    def test_configured_harnesses_validate(self):
-        self.assertEqual(km.problems(harness_cfg()), [])
-
     def test_harness_presets_resolve_to_commands(self):
         c = harness_cfg()
+        self.assertEqual(km.problems(c), [], "opencode needs no effort")
         self.assertEqual(run_cli(c, "cmd", "reviewer").stdout.strip(), "opencode -m anthropic/sonnet")
         self.assertEqual(run_cli(c, "cmd", "reviewer", "--oneshot").stdout.strip(),
                          "opencode run -m anthropic/sonnet")
@@ -558,12 +510,8 @@ class AnyHarnessTest(unittest.TestCase):
         del c["models"]["gm"]["effort"]
         self.assertIn("model gm: missing effort", km.problems(c))
         self.assertIn("model critic: missing effort", km.problems(cfg(models__critic__effort=DELETE)))
-        self.assertEqual(km.problems(harness_cfg()), [], "opencode needs no effort")
 
     def test_unknown_harness_and_bad_definitions(self):
-        errs = km.problems(cfg(models__critic={"cli": "nope", "model": "m"}))
-        self.assertIn("model critic: unknown harness 'nope'; use one of pi, codex, claude "
-                      "or define it under harnesses", errs)
         c = harness_cfg()
         c["harnesses"]["pi"] = dict(OPENCODE)
         c["harnesses"]["broken"] = {"command": [], "oneshot": "x", "models": [""], "efforts": "high",
@@ -586,8 +534,7 @@ class AnyHarnessTest(unittest.TestCase):
     def test_harness_model_listing_checks_presets(self):
         listing = subprocess.CompletedProcess(["opencode", "models"], 0, "anthropic/sonnet\nopenai/gpt\n", "")
         c = harness_cfg()
-        for name in ("deep", "critic", "builder", "builder2", "checker", "gm"):
-            del c["models"][name]
+        c["models"] = {"oc": c["models"]["oc"]}
         with mock.patch.object(km.shutil, "which", return_value="/fake/opencode"), \
                 mock.patch.object(km.subprocess, "run", return_value=listing):
             self.assertEqual(km.availability(c), ([], []))
@@ -605,10 +552,7 @@ class AnyHarnessTest(unittest.TestCase):
 
     def test_harnesses_and_models_commands(self):
         with tempfile.TemporaryDirectory() as d:
-            exe = Path(d) / "opencode"
-            exe.write_text("#!/bin/sh\nprintf 'anthropic/sonnet\\nopenai/gpt\\n'\n")
-            exe.chmod(0o755)
-            env = {"PATH": "%s%s%s" % (d, os.pathsep, os.environ.get("PATH", ""))}
+            env = fake_executable(d, "opencode", "printf 'anthropic/sonnet\\nopenai/gpt\\n'\n")
             r = run_cli(harness_cfg(), "harnesses", env_extra=env)
             self.assertEqual(r.returncode, 0, r.stderr)
             names = [line.split()[0] for line in r.stdout.splitlines()[1:]]
@@ -622,10 +566,6 @@ class AnyHarnessTest(unittest.TestCase):
         r = run_cli(harness_cfg(), "models", "nope")
         self.assertIn("unknown harness 'nope'", r.stderr)
 
-    def test_example_harness_is_valid(self):
-        example = json.loads((SCRIPT.parent.parent / "references" / "config.example.json").read_text())
-        self.assertTrue(example.get("harnesses"))
-        self.assertEqual(km.problems(example), [])
 
 
 if __name__ == "__main__":

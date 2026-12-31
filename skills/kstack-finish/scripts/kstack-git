@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Stateless, fail-closed Git mechanics; callers prove ownership and quiescence. Writes no files."""
+"""Stateless, fail-closed Git mechanics; callers prove ownership and quiescence. Writes no files.
+merge-pr is gated by the kstack-log job log."""
 import argparse
 import contextlib
 import errno
@@ -9,11 +10,15 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import sys
 import time
 
+SNAPSHOT = """query($owner:String!, $repo:String!, $pr:Int!) {
+ repository(owner:$owner, name:$repo) { nameWithOwner pullRequest(number:$pr) {
+  number state headRefOid baseRefName baseRef { target { oid } } } } }"""
 MARKERS = ("rebase-merge", "rebase-apply", "BISECT_START", "MERGE_HEAD",
            "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer")
 
@@ -219,14 +224,19 @@ def snapshot_branch_config(args):
     return "done", config_snapshot(args.branch)[0]
 
 
-def gh_view(number, fields, timeout=60):
-    result = run(["gh", "pr", "view", str(number), "--json", fields], timeout=timeout)
+def gh_json(args, timeout):
+    result = run(["gh", *args], timeout=timeout)
     if result.returncode:
         raise Failure("gh: " + result.stderr.strip())
     value = json.loads(result.stdout)
     if not isinstance(value, dict):
         raise Failure("invalid PR response")
     return value
+
+
+def gh_view(number, fields, timeout=60, repo=None):
+    scope = ["--repo", repo] if repo else []
+    return gh_json(["pr", "view", str(number), *scope, "--json", fields], timeout)
 
 
 def delete_local_branch(args):
@@ -296,9 +306,65 @@ def user_allows_merge():
     return isinstance(finish, dict) and finish.get("allow_merge") is True
 
 
+def independent(state, pr, tester):
+    """Not the lead, and neither an author nor a descendant of one (the owner is an author)."""
+    if tester == state["lead"]:
+        return False
+    while tester is not None:
+        if tester in state["authors"][pr]:
+            return False
+        tester = state["agents"][tester]
+    return True
+
+
+def snapshot_pr(repo, number, timeout):
+    owner, name = repo.split("/")
+    value = gh_json(["api", "graphql", "-f", "query=" + SNAPSHOT, "-f", "owner=" + owner,
+                     "-f", "repo=" + name, "-F", "pr=" + str(number)], timeout)
+    if value.get("errors"):
+        raise Failure("gh: GraphQL errors")
+    found = value["data"]["repository"]
+    pr = found["pullRequest"]
+    if found["nameWithOwner"].lower() != repo.lower() or pr["number"] != number:
+        raise Failure("GitHub returned a different repository or PR")
+    return pr
+
+
+def submit_merge(log, args, expected, deadline, remaining):
+    """Check the job logs and a fresh snapshot, and submit, under the job-log lock."""
+    with log["locked"](args.job, deadline=deadline) as (_, state, _):
+        def require_permission():
+            if args.pr not in state["approved"] and not user_allows_merge():
+                raise Failure("merge permission required (user decision)")
+
+        if not state["repo"] or state["repo"].lower() != args.repo.lower():
+            raise Failure("repository does not match the job log")
+        if state["owners"].get(args.pr) != args.actor:
+            raise Failure("only the logged owner of this PR may merge it")
+        other = log["other_owner"](args.job, state["repo"], args.pr, deadline)
+        if other:
+            raise Failure("another job also owns this PR: " + other)
+        require_permission()
+        pr = snapshot_pr(state["repo"], args.pr, remaining())
+        if pr["state"] != "OPEN" or pr["headRefOid"] != expected:
+            raise Failure("PR not OPEN at matched head")
+        base = branch(pr["baseRefName"])
+        proof = state["tests"].get(args.pr)
+        tip = oid(pr["baseRef"]["target"]["oid"])
+        if not proof or (proof["result"], proof["head"], proof["base_ref"], proof["base_sha"]) != (
+                "PASS", expected, base, tip):
+            raise Failure("latest logged test is not a PASS for this head, base branch and base tip")
+        if not all(independent(state, args.pr, tester) for tester in proof["testers"]):
+            raise Failure("testers are not independent of the lead, owner and authors")
+        require_permission()  # standing permission may have been withdrawn meanwhile
+        result = run(["gh", "pr", "merge", str(args.pr), "--repo", state["repo"], "--" + args.method,
+                      "--match-head-commit", expected], timeout=remaining())
+        if result.returncode:
+            raise Failure("merge refused: " + result.stderr.strip())
+        return state["repo"], base
+
+
 def merge_pr(args):
-    if not args.user_consented and not user_allows_merge():
-        raise Failure("merge permission required (user decision)")
     expected = oid(args.match_head)
     deadline = time.monotonic() + args.timeout_seconds
 
@@ -308,21 +374,28 @@ def merge_pr(args):
             raise Failure("pending/timeout awaiting API-confirmed merge")
         return left
 
+    log = runpy.run_path(str(Path(__file__).resolve().parents[2] / "kstack-swarm/scripts/kstack-log"))
+    try:
+        # Held until the merge is API-confirmed or we exit: one pending merge at a time.
+        with log["directory_locked"](args.job, deadline):
+            repo, base = submit_merge(log, args, expected, deadline, remaining)
+            merge = confirm_merge(args, expected, repo, base, remaining)
+    except log["LogError"] as exc:
+        raise Failure(str(exc))
+    print("merge " + merge)  # unlocked: stalled stdout must not block other merges
+    base_ref = fetch(args.remote, base)
+    if not ancestor(merge, base_ref):
+        raise Failure("merge SHA not on fetched base")
+    if args.method == "merge" and not ancestor(expected, base_ref):
+        raise Failure("verified head not on fetched base")
+    return "done", merge
+
+
+def confirm_merge(args, expected, repo, base, remaining):
     fields = "state,headRefOid,mergeCommit,baseRefName"
-    pr = gh_view(args.pr, fields, remaining())
-    if pr.get("state") != "OPEN" or pr.get("headRefOid") != expected:
-        raise Failure("PR not OPEN at matched head")
-    base = pr.get("baseRefName")
-    if not isinstance(base, str):
-        raise Failure("PR base missing")
-    branch(base)
-    result = run(["gh", "pr", "merge", str(args.pr), "--" + args.method,
-                  "--match-head-commit", expected], timeout=remaining())
-    if result.returncode:
-        raise Failure("merge refused: " + result.stderr.strip())
     delay = 0.1
     while True:
-        pr = gh_view(args.pr, fields, remaining())
+        pr = gh_view(args.pr, fields, remaining(), repo)
         if pr.get("headRefOid") != expected or pr.get("baseRefName") != base:
             raise Failure("PR head/base changed")
         if pr.get("state") == "MERGED":
@@ -331,14 +404,7 @@ def merge_pr(args):
             raise Failure("PR closed without merge")
         time.sleep(min(delay, remaining()))
         delay = min(delay * 2, 5)
-    merge = oid((pr.get("mergeCommit") or {}).get("oid", ""))
-    print("merge " + merge)
-    base_ref = fetch(args.remote, base)
-    if not ancestor(merge, base_ref):
-        raise Failure("merge SHA not on fetched base")
-    if args.method == "merge" and not ancestor(expected, base_ref):
-        raise Failure("verified head not on fetched base")
-    return "done", merge
+    return oid((pr.get("mergeCommit") or {}).get("oid", ""))
 
 
 def no_escape(path):
@@ -365,38 +431,29 @@ def scratch_relative(path, root):
     raise Retained("scratch path not strictly contained in owned root")
 
 
-def directory_flags():
+@contextlib.contextmanager
+def pinned_directory(parts, parent=None):
+    """Yield an fd for `parts`, walked from the `parent` fd (else from parts[0]) without following links."""
     if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
         raise Failure("safe directory descriptors unavailable")
-    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-
-
-def open_relative(parent, parts):
-    fd = os.dup(parent)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if parent is None:
+        fd, parts = os.open(parts[0], flags), parts[1:]
+    else:
+        fd = os.dup(parent)
     try:
-        for part in parts:
-            child = os.open(part, directory_flags(), dir_fd=fd)
-            os.close(fd)
-            fd = child
-        return fd
-    except OSError as exc:
-        os.close(fd)
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            raise Retained("symlink or changed directory component") from exc
-        raise
-
-
-@contextlib.contextmanager
-def closing_fd(fd):
-    try:
+        try:
+            for part in parts:
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise Retained("symlink or changed directory component") from exc
+            raise
         yield fd
     finally:
         os.close(fd)
-
-
-def open_directory(path):
-    with closing_fd(os.open(path.anchor, directory_flags())) as fd:
-        return open_relative(fd, path.parts[1:])
 
 
 def identity(info):
@@ -405,7 +462,7 @@ def identity(info):
 
 @contextlib.contextmanager
 def checked_directory(parent, name, expected, reason):
-    with closing_fd(open_relative(parent, (name,))) as fd:
+    with pinned_directory((name,), parent) as fd:
         if identity(os.fstat(fd)) != expected:
             raise Retained(reason)
         yield fd
@@ -422,7 +479,7 @@ def file_hash(parent, name, expected):
     return digest.hexdigest()
 
 
-def scratch_snapshot(path, parent_fd=None):
+def scratch_snapshot(path, parent_fd):
     records, identities = [], {}
 
     def visit(parent, name, relative):
@@ -438,12 +495,7 @@ def scratch_snapshot(path, parent_fd=None):
         else:
             raise Retained("symlink or special scratch entry " + relative)
 
-    if parent_fd is None:
-        path = scratch_entry(path)
-        with closing_fd(open_directory(path.parent)) as fd:
-            visit(fd, path.name, ".")
-    else:
-        visit(parent_fd, path.name, ".")
+    visit(parent_fd, path.name, ".")
     return digest(records), records, identities
 
 
@@ -451,7 +503,8 @@ def scratch_digest(args):
     path = scratch_entry(args.path)
     if not path_exists(path):
         return "absent", "scratch-path"
-    return "done", scratch_snapshot(path)[0]
+    with pinned_directory(path.parent.parts) as parent:
+        return "done", scratch_snapshot(path, parent)[0]
 
 
 def require_untracked(path):
@@ -477,24 +530,22 @@ def require_untracked(path):
 
 def unlink_snapshot(parent, name, records, identities):
     # Post-order delete only inventoried entries; scoped no-follow fds pin ancestors, O(depth) fds.
-    entries = {record[0]: record for record in records}
     children = {}
-    for relative in entries:
-        if relative != ".":
-            children.setdefault(str(Path(relative).parent), []).append(relative)
+    for record in records[1:]:  # records[0] is the root, "."
+        children.setdefault(str(Path(record[0]).parent), []).append(record)
 
     def unchanged(fd, leaf, relative):
         info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
         if identity(info) != identities[relative]:
             raise Retained("scratch entry changed before unlink")
 
-    def remove(fd, leaf, relative):
+    def remove(fd, leaf, record):
+        relative = record[0]
         unchanged(fd, leaf, relative)
-        record = entries[relative]
         if record[1] == "directory":
             with checked_directory(fd, leaf, identities[relative], "scratch directory changed before unlink") as child:
                 for item in children.get(relative, ()):
-                    remove(child, Path(item).name, item)
+                    remove(child, Path(item[0]).name, item)
             unchanged(fd, leaf, relative)
             os.rmdir(leaf, dir_fd=fd)
         else:
@@ -502,7 +553,7 @@ def unlink_snapshot(parent, name, records, identities):
                 raise Retained("scratch hash changed before unlink")
             os.unlink(leaf, dir_fd=fd)
 
-    remove(parent, name, ".")
+    remove(parent, name, records[0])
 
 
 def delete_scratch(args):
@@ -514,10 +565,8 @@ def delete_scratch(args):
     path = root / relative
     with contextlib.ExitStack() as stack:
         try:
-            owned_fd = open_directory(root)
-            stack.callback(os.close, owned_fd)
-            parent = open_relative(owned_fd, relative.parts[:-1])
-            stack.callback(os.close, parent)
+            owned_fd = stack.enter_context(pinned_directory(root.parts))
+            parent = stack.enter_context(pinned_directory(relative.parts[:-1], owned_fd))
             os.stat(path.name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
             return "absent", "scratch-path"
@@ -533,8 +582,7 @@ def delete_scratch(args):
         unlink_snapshot(parent, path.name, records, identities)
         if identity(os.lstat(root)) != identity(os.fstat(owned_fd)):
             raise Retained("owned root changed during unlink")
-        checked_parent = open_relative(owned_fd, relative.parts[:-1])
-        stack.callback(os.close, checked_parent)
+        checked_parent = stack.enter_context(pinned_directory(relative.parts[:-1], owned_fd))
         if identity(os.fstat(checked_parent)) != identity(os.fstat(parent)):
             raise Retained("scratch ancestor changed during unlink")
         if path_exists(path):
@@ -555,37 +603,19 @@ def checkout_state():
 
 def sync_local(args):
     base_ref = fetch(args.remote, args.base)
-    current, head, upstream, status = checkout_state()
+    current, _, upstream, status = checkout_state()
     try:
-        entries = worktrees()
-        for entry in entries:
+        for entry in worktrees():
             idle(entry["worktree"])
         if status:
             raise Retained("dirty checkout")
-        if current != args.base and (not current or not args.owned_branch
-                                     or not args.owned_expect or current != args.owned_branch):
-            raise Retained("unowned or detached checkout")
-        if current != args.base and head != oid(args.owned_expect):
-            raise Retained("owned branch tip changed")
+        if current != args.base:
+            raise Retained("non-base or detached checkout")
         local_ref = "refs/heads/" + branch(args.base)
         old = ref_tip(local_ref)
         if old is None or not ancestor(old, base_ref):
             raise Retained("local base missing/divergent")
-        if current == args.base:
-            git_or_retain("fast-forward refused", "merge", "--ff-only", "--no-overwrite-ignore", base_ref)
-        else:
-            if any(e.get("branch") == local_ref for e in entries):
-                raise Retained("base checked out in another worktree")
-            # Rebase's reset overwrites ignored paths: probe with protected switches first.
-            git_or_retain("rebase checkout refused", "switch", "--detach", "--no-overwrite-ignore", base_ref)
-            git_or_retain("owned checkout restore refused", "switch", "--no-overwrite-ignore", current)
-            git("update-ref", local_ref, ref_tip(base_ref), old)
-            result = git("rebase", base_ref, check=False)
-            if result.returncode:
-                git("rebase", "--abort")
-                if checkout_state()[1] != head:
-                    raise Failure("rebase abort did not restore original HEAD")
-                raise Retained("rebase conflict; aborted, commits preserved")
+        git_or_retain("fast-forward refused", "merge", "--ff-only", "--no-overwrite-ignore", base_ref)
         after = checkout_state()
         if after[0] != current or after[2] != upstream or after[3] or not ancestor(base_ref, after[1]):
             raise Retained("sync readback mismatch")
@@ -622,10 +652,10 @@ def build_parser():
         remove_worktree: ("path", "expect-head"),
         snapshot_branch_config: ("branch", ""),
         delete_local_branch: ("branch expect base", "config-digest via-head pr"),
-        merge_pr: ("pr match-head", ""),
+        merge_pr: ("job actor repo pr match-head", ""),
         scratch_digest: ("path", ""),
         delete_scratch: ("path expect root", ""),
-        sync_local: ("base", "owned-branch owned-expect"),
+        sync_local: ("base", ""),
     }
     for function, (required, optional) in specifications.items():
         name = function.__name__.replace("_", "-")
@@ -640,7 +670,6 @@ def build_parser():
         if name == "merge-pr":
             sub.add_argument("--method", choices=("merge", "squash", "rebase"), required=True)
             sub.add_argument("--timeout-seconds", type=positive_seconds, default=600)
-            sub.add_argument("--user-consented", action="store_true")
     return parser
 
 
