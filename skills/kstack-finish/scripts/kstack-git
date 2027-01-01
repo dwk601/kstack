@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Stateless, fail-closed Git mechanics; callers prove ownership and quiescence. Writes no files, except that
-merge-pr, gated by the kstack-log job log, appends `consume` there for an external PASS just before submission;
-a refusal, crash or timeout from then on leaves it spent even if nothing was submitted."""
+"""Stateless, fail-closed Git mechanics; callers prove ownership and quiescence. Writes no files.
+merge-pr is gated by the kstack-log job log."""
 import argparse
 import contextlib
 import errno
@@ -333,7 +332,7 @@ def snapshot_pr(repo, number, timeout):
 
 def submit_merge(log, args, expected, deadline, remaining):
     """Check the job logs and a fresh snapshot, and submit, under the job-log lock."""
-    with log["locked"](args.job, deadline=deadline) as (fd, state, _):
+    with log["locked"](args.job, deadline=deadline) as (_, state, _):
         def require_permission():
             if args.pr not in state["approved"] and not user_allows_merge():
                 raise Failure("merge permission required (user decision)")
@@ -350,8 +349,7 @@ def submit_merge(log, args, expected, deadline, remaining):
         if pr["state"] != "OPEN" or pr["headRefOid"] != expected:
             raise Failure("PR not OPEN at matched head")
         base = branch(pr["baseRefName"])
-        external = state.get("external", {}).get(args.pr)  # a log replay keeps at most one of the two
-        proof = external["verdict"] if external else state["tests"].get(args.pr)
+        proof = state["tests"].get(args.pr)
         tip = oid(pr["baseRef"]["target"]["oid"])
         if not proof or (proof["result"], proof["head"], proof["base_ref"], proof["base_sha"]) != (
                 "PASS", expected, base, tip):
@@ -359,9 +357,6 @@ def submit_merge(log, args, expected, deadline, remaining):
         if not all(independent(state, args.pr, tester) for tester in proof["testers"]):
             raise Failure("testers are not independent of the lead, owner and authors")
         require_permission()  # standing permission may have been withdrawn meanwhile
-        if external:  # single use: spent even if the submission fails or is uncertain
-            log["consume"](args.job, fd, state, external["root"], args.pr)
-            require_permission()  # or withdrawn during that write; the PASS stays spent
         result = run(["gh", "pr", "merge", str(args.pr), "--repo", state["repo"], "--" + args.method,
                       "--match-head-commit", expected], timeout=remaining())
         if result.returncode:

@@ -60,9 +60,7 @@ Config reference: [example](skills/kstack-setup/references/config.example.json).
 
 ## Trust
 
-Any process running as you can falsify job-log records or call GitHub directly. GitHub pins the PR head at merge, not the base tip; the base can advance just before or while a merge is queued. External verification's identities and provenance are same-user assertions too, not authentication.
-
-Older kstack installs fail closed on any log in the shared state directory that has the external-verification events, blocking owner assignment and merges of other jobs. Upgrade every reader before the first `authorize`; never edit, move or delete logs to work around it.
+Any process running as you can falsify job-log records or call GitHub directly. GitHub pins the PR head at merge, not the base tip; the base can advance just before or while a merge is queued.
 
 ## Tests
 

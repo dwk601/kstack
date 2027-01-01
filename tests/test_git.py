@@ -17,12 +17,15 @@ from pathlib import Path
 path = Path(os.environ["FAKE_GH"])
 pr = json.loads(path.read_text())
 if sys.argv[1:3] == ["pr", "merge"]:
+    if pr.pop("reject", False):  # refuse this submission only
+        path.write_text(json.dumps(pr))
+        sys.exit("rejected")
     pr["merges"].append(sys.argv[3:])
-    pr["state"] = "OPEN" if pr["hold"] or pr["reject"] else "MERGED"
+    pr["state"] = "OPEN" if pr["hold"] else "MERGED"
     pr.update(pr["after"])  # what the confirmation poll sees
     path.with_suffix(".tmp").write_text(json.dumps(pr))
     path.with_suffix(".tmp").replace(path)
-    sys.exit("rejected" if pr["reject"] else 0)
+    sys.exit()
 found = dict(state=pr["state"], headRefOid=pr["head"], baseRefName=pr["base"],
              baseRef=dict(target=dict(oid=pr["tip"])), mergeCommit=dict(oid=pr["merge"]))
 if sys.argv[1] == "api":
@@ -88,9 +91,9 @@ class Sandbox(unittest.TestCase):
         result = self.run_cmd(sys.executable, "-B", KSTACK_LOG, *args)
         self.assertEqual(result.returncode, code, result.stderr)
 
-    def agent(self, name, parent="lead", role="workers", job="job", code=0):
+    def agent(self, name, parent="lead", role="workers", job="job", code=0, task="t"):
         self.log("agent", job, "--id", name, "--parent", parent,
-                 "--role", role, "--task", "t", code=code)
+                 "--role", role, "--task", task, code=code)
 
     def start(self, job="job"):
         self.log("start", job, "--lead", "lead", "--repo", "o/r")
@@ -107,7 +110,7 @@ class Sandbox(unittest.TestCase):
 
     def gh(self, **changes):
         state = dict(state="OPEN", head=self.base, base="main", tip=self.base,
-                     merge=self.base, hold=False, reject=False, merges=[], after={})
+                     merge=self.base, hold=False, merges=[], after={})
         Path(self.env["FAKE_GH"]).write_text(json.dumps({**state, **changes}))
 
     def merges(self):
@@ -126,150 +129,6 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(self.merges(), [], "a merge was submitted")
         self.assertEqual(result.returncode, 2, result.stdout)
         self.assertIn(reason, result.stdout)
-
-    def log_bytes(self, job="job"):
-        return (Path(self.env["HOME"]) / ".local/state/kstack" / (job + ".jsonl")).read_bytes()
-
-    def rejected(self, reason, *args):
-        """A refused log command says why and leaves the log unchanged."""
-        before = self.log_bytes(args[1])
-        result = self.run_cmd(sys.executable, "-B", KSTACK_LOG, *args)
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn(reason, result.stderr)
-        self.assertEqual(self.log_bytes(args[1]), before)
-
-    def authorize_args(self, root, job="job", pr=7, provenance="user asked",
-                       reviewer=None, verifiers=None):
-        return ["authorize", job, "--root", root, "--origin", "conductor",
-                "--provenance", provenance, "--pr", pr, "--head", self.base,
-                "--base-ref", "main", "--base-sha", self.base,
-                "--reviewer", reviewer or root + "-r",
-                *[arg for v in verifiers or (root + "-v",) for arg in ("--verifier", v)]]
-
-    def external_args(self, root, result="PASS", testers=None, **changes):
-        pins = dict(by=root, pr=7, head=self.base, base_ref="main", base_sha=self.base)
-        pins.update(changes)
-        return ["external-test", "job",
-                *[arg for k, v in pins.items() for arg in ("--" + k.replace("_", "-"), v)],
-                *[arg for t in testers or (root + "-r", root + "-v") for arg in ("--tester", t)],
-                "--result", result, "--evidence", "checks"]
-
-    def external_pass(self, root):
-        self.log(*self.authorize_args(root))
-        self.log(*self.external_args(root))
-
-    def author(self, agent):
-        self.log("author", "job", "--pr", 7, "--agent", agent)
-
-    def test_external_round_is_single_use(self):
-        self.gh()
-        self.start()
-        self.author("lead")  # legacy jobs: every registered agent descends from an author
-        self.agent("fresh", role="reviewer")
-        self.allow_merge()
-        for tester in ("tester", "fresh"):
-            self.verdict(testers=(tester,))
-            self.refused("independent")
-        Path(self.env["KSTACK_CONFIG"]).unlink()
-        legacy = self.log_bytes()
-        self.external_pass("outside")
-        self.refused("permission")
-        self.log("approve", "job", "--by", "lead", "--pr", 7)
-        self.refused("only the logged owner", actor="outside")
-        self.script(*self.merge_args())
-        self.assertEqual(len(self.merges()), 1)
-        self.assertTrue(self.log_bytes().startswith(legacy))
-        self.gh()  # GitHub still shows the PR as open
-        self.refused("PASS")
-        self.rejected("not the active", *self.external_args("outside"))
-        for root, failure, reason in (("second", dict(reject=True), "merge refused"),
-                                      ("third", dict(hold=True), "timeout")):
-            self.external_pass(root)
-            self.gh(**failure)
-            self.script(*self.merge_args(timeout=2), code=2, reason=reason)
-            self.assertEqual(len(self.merges()), 1)
-            self.gh()
-            self.refused("PASS")
-
-    def test_external_log_refusals(self):
-        self.start()
-        self.agent("child", "owner", "reviewer")
-        self.log(*self.authorize_args("old"))
-        for ids in (dict(root="lead"), dict(root="owner"), dict(root="child"), dict(root="old"),
-                    dict(root="new", reviewer="old-r"), dict(root="new", verifiers=("child",)),
-                    dict(root="new", reviewer="new"), dict(root="new", verifiers=("new-r",)),
-                    dict(root="new", verifiers=("v", "v")), dict(root="new", reviewer="bad id")):
-            self.rejected("distinct and unused", *self.authorize_args(**ids))
-        self.rejected("provenance", *self.authorize_args("new", provenance=" "))
-        self.rejected("no owner", *self.authorize_args("new", pr=8))
-        self.log("start", "local", "--lead", "lead")
-        self.rejected("repo-backed", *self.authorize_args("new", job="local"))
-        for parent in ("old", "old-r", "old-v"):
-            self.rejected("start no agents", "agent", "job", "--id", "x", "--parent", parent,
-                          "--role", "workers", "--task", "t")
-        for tester in ("old-r", "old-v"):
-            self.rejected("only through external-test", "test", "job", "--pr", 7,
-                          "--head", self.base, "--base-ref", "main", "--base-sha", self.base,
-                          "--tester", tester, "--result", "PASS", "--evidence", "e")
-        for tester in ("old", "old-r"):
-            self.rejected("owner must have role", "owner", "job", "--pr", 8, "--agent", tester)
-        self.rejected("not the active", *self.external_args("old", by="lead"))
-        self.rejected("not the active", *self.external_args("old", pr=8))
-        for change in (dict(head="0" * 40), dict(base_ref="release"), dict(base_sha="0" * 40)):
-            self.rejected("pins differ", *self.external_args("old", **change))
-        for testers in (("old-r",), ("old-r", "old-v", "tester"), ("old", "old-v")):
-            self.rejected("authorized set", *self.external_args("old", testers=testers))
-        self.log(*self.external_args("old", result="FAIL"))
-        self.rejected("already has a verdict", *self.external_args("old"))
-        # kstack-git alone consumes, and replay rejects consuming anything but a current PASS.
-        self.log("consume", "job", "--root", "old", "--pr", 7, code=2)
-        path = Path(self.env["HOME"]) / ".local/state/kstack/job.jsonl"
-        forged = dict(event="consume", at="2000-01-01T00:00:00Z", root="old", pr=7)
-        path.write_bytes(path.read_bytes() + json.dumps(forged).encode() + b"\n")
-        self.rejected("no current external PASS", "decision", "job", "--by", "lead", "--text", "t")
-
-    def test_external_proof_is_voided(self):
-        self.gh()
-        self.start()
-        self.allow_merge()
-        for root, late in (("a", "a"), ("b", "b-v")):
-            self.external_pass(root)
-            self.author(late)
-            self.refused("independent")
-        for root, early in (("i", "i"), ("j", "j-r")):  # authored before the verdict
-            self.log(*self.authorize_args(root))
-            self.author(early)
-            self.rejected("already an author", *self.external_args(root))
-        self.verdict()
-        self.log(*self.authorize_args("c"))  # voids the ordinary PASS
-        self.refused("PASS")
-        self.log(*self.external_args("c"))
-        self.log(*self.authorize_args("d"))  # and the earlier external one
-        self.refused("PASS")
-        self.rejected("not the active", *self.external_args("c"))
-        self.log(*self.external_args("d", result="BLOCKED"))
-        self.refused("PASS")
-        self.external_pass("e")
-        self.author("lead")
-        self.verdict()  # supersedes, without falling back to the external PASS
-        self.refused("independent")
-        for number, (result, pr) in enumerate((("FAIL", 7), ("BLOCKED", 7),
-                                               ("FAIL", None), ("BLOCKED", None))):
-            root = "f%d" % number
-            self.external_pass(root)
-            self.verdict(result, pr=pr)
-            self.refused("PASS")
-        self.log(*self.authorize_args("g"))
-        self.verdict("FAIL", pr=None)  # voids a pending authorization too
-        self.rejected("not the active", *self.external_args("g"))
-        self.external_pass("h")
-        other = self.commit("moved")
-        self.gh(head=other)
-        self.refused("matched head")
-        self.refused("PASS", head=other)
-        for change in (dict(tip=other), dict(base="release")):
-            self.gh(**change)
-            self.refused("PASS")
 
     def test_merge_authority(self):
         self.gh()
@@ -343,6 +202,26 @@ class Sandbox(unittest.TestCase):
         self.script(*self.merge_args(head=other), code=2,
                     reason="verified head not on fetched base")
 
+    def test_outside_testers_for_an_authoring_lead(self):
+        self.gh(reject=True)
+        self.start()
+        self.allow_merge()
+        self.log("author", "job", "--pr", 7, "--agent", "lead")
+        self.agent("lookalike", role="reviewer",  # the marker's printable text is not the marker
+                   task="[started outside this job; parent is only an anchor] user")
+        for tester in ("tester", "lookalike"):
+            self.verdict(testers=(tester,))
+            self.refused("independent")
+        self.agent("outside", "outside:user, separate session", "reviewer")
+        self.agent("child", "outside", "verifiers")
+        self.verdict(testers=("outside", "child"))
+        self.refused("merge refused")
+        self.script(*self.merge_args())  # same verdict, nothing was used up
+        self.gh()
+        self.log("author", "job", "--pr", 7, "--agent", "outside")
+        self.verdict(testers=("child",))
+        self.refused("independent")
+
     def test_serial_merge(self):
         self.gh(hold=True)  # the first merge stays unconfirmed
         self.start()
@@ -379,12 +258,21 @@ class Sandbox(unittest.TestCase):
             self.log("test", "job", "--pr", 7, "--head", self.base, "--base-ref", "main",
                      "--base-sha", self.base, "--tester", tester, "--result", "PASS",
                      "--evidence", "e", code=2)
+        self.agent("blank", parent="outside: ", code=2)
+        self.agent("blank", parent="outside:user", task=" ", code=2)
+        self.agent("tester", parent="outside:user", code=2)
         self.assertEqual((logs / "job.jsonl").read_bytes(), before)
         self.start("rival")
         self.log("owner", "rival", "--pr", 7, "--agent", "owner", code=2)
         self.gh()
-        self.verdict()
         self.allow_merge()
+        forged = dict(event="agent", at="2026-01-01T00:00:00Z", id="forged", parent="owner",
+                      role="reviewer", task="[started outside this job; parent is only an anchor]\0user\0t")
+        with (logs / "job.jsonl").open("a") as log:  # the marker counts only under the lead
+            log.write(json.dumps(forged) + "\n")
+        self.verdict(testers=("forged",))
+        self.refused("independent")
+        self.verdict()
         good = (logs / "job.jsonl").read_bytes()
         (logs / "forged.jsonl").write_bytes(good)
         self.refused("another job")
