@@ -17,6 +17,9 @@ from pathlib import Path
 path = Path(os.environ["FAKE_GH"])
 pr = json.loads(path.read_text())
 if sys.argv[1:3] == ["pr", "merge"]:
+    if pr.pop("reject", False):  # refuse this submission only
+        path.write_text(json.dumps(pr))
+        sys.exit("rejected")
     pr["merges"].append(sys.argv[3:])
     pr["state"] = "OPEN" if pr["hold"] else "MERGED"
     pr.update(pr["after"])  # what the confirmation poll sees
@@ -88,9 +91,9 @@ class Sandbox(unittest.TestCase):
         result = self.run_cmd(sys.executable, "-B", KSTACK_LOG, *args)
         self.assertEqual(result.returncode, code, result.stderr)
 
-    def agent(self, name, parent="lead", role="workers", job="job", code=0):
+    def agent(self, name, parent="lead", role="workers", job="job", code=0, task="t"):
         self.log("agent", job, "--id", name, "--parent", parent,
-                 "--role", role, "--task", "t", code=code)
+                 "--role", role, "--task", task, code=code)
 
     def start(self, job="job"):
         self.log("start", job, "--lead", "lead", "--repo", "o/r")
@@ -199,6 +202,26 @@ class Sandbox(unittest.TestCase):
         self.script(*self.merge_args(head=other), code=2,
                     reason="verified head not on fetched base")
 
+    def test_outside_testers_for_an_authoring_lead(self):
+        self.gh(reject=True)
+        self.start()
+        self.allow_merge()
+        self.log("author", "job", "--pr", 7, "--agent", "lead")
+        self.agent("lookalike", role="reviewer",  # the marker's printable text is not the marker
+                   task="[started outside this job; parent is only an anchor] user")
+        for tester in ("tester", "lookalike"):
+            self.verdict(testers=(tester,))
+            self.refused("independent")
+        self.agent("outside", "outside:user, separate session", "reviewer")
+        self.agent("child", "outside", "verifiers")
+        self.verdict(testers=("outside", "child"))
+        self.refused("merge refused")
+        self.script(*self.merge_args())  # same verdict, nothing was used up
+        self.gh()
+        self.log("author", "job", "--pr", 7, "--agent", "outside")
+        self.verdict(testers=("child",))
+        self.refused("independent")
+
     def test_serial_merge(self):
         self.gh(hold=True)  # the first merge stays unconfirmed
         self.start()
@@ -235,12 +258,21 @@ class Sandbox(unittest.TestCase):
             self.log("test", "job", "--pr", 7, "--head", self.base, "--base-ref", "main",
                      "--base-sha", self.base, "--tester", tester, "--result", "PASS",
                      "--evidence", "e", code=2)
+        self.agent("blank", parent="outside: ", code=2)
+        self.agent("blank", parent="outside:user", task=" ", code=2)
+        self.agent("tester", parent="outside:user", code=2)
         self.assertEqual((logs / "job.jsonl").read_bytes(), before)
         self.start("rival")
         self.log("owner", "rival", "--pr", 7, "--agent", "owner", code=2)
         self.gh()
-        self.verdict()
         self.allow_merge()
+        forged = dict(event="agent", at="2026-01-01T00:00:00Z", id="forged", parent="owner",
+                      role="reviewer", task="[started outside this job; parent is only an anchor]\0user\0t")
+        with (logs / "job.jsonl").open("a") as log:  # the marker counts only under the lead
+            log.write(json.dumps(forged) + "\n")
+        self.verdict(testers=("forged",))
+        self.refused("independent")
+        self.verdict()
         good = (logs / "job.jsonl").read_bytes()
         (logs / "forged.jsonl").write_bytes(good)
         self.refused("another job")

@@ -20,6 +20,8 @@ RESULTS = ("PASS", "FAIL", "BLOCKED")
 ROLES = ("planner", "plan_critic", "workers", "reviewer", "verifiers")  # as in kstack-models
 TESTER_ROLES = ("reviewer", "verifiers")
 LOCK_WAIT = 10  # seconds; merge uses its own deadline
+# NUL: no command-line argument can contain it, so no task given to the CLI, old or new, passes for this marker.
+OUTSIDE = "[started outside this job; parent is only an anchor]\0"
 FIELDS = {  # record keys besides event and at; also each command's flags
     "start": "lead repo", "agent": "id parent role task", "decision": "by text",
     "owner": "pr agent", "author": "pr agent", "approve": "by prs",
@@ -72,7 +74,8 @@ def apply(state, record):
         require(known(record["parent"]), "parent is not registered")
         require(record["role"] in ROLES, "role must be one of " + ", ".join(ROLES))
         require(text(record["task"]), "empty task")
-        state["agents"][record["id"]] = record["parent"]
+        outside = record["parent"] == state["lead"] and record["task"].startswith(OUTSIDE)
+        state["agents"][record["id"]] = None if outside else record["parent"]  # None: no ancestor
         state["roles"][record["id"]] = record["role"]
     elif event == "decision":
         require(known(record["by"]) and text(record["text"]), "unknown actor or empty text")
@@ -217,6 +220,10 @@ def append(event, job, **fields):
     deadline = time.monotonic() + LOCK_WAIT
     guard = directory_locked(job, deadline) if event == "owner" else contextlib.nullcontext()
     with guard, locked(job, write=True, deadline=deadline) as (fd, state, _):
+        if event == "agent" and fields["parent"].startswith("outside:"):
+            provenance = fields["parent"][len("outside:"):]
+            require(text(provenance) and text(fields["task"]), "outside agent needs provenance and task")
+            fields.update(parent=state["lead"], task=OUTSIDE + provenance + "\0" + fields["task"])
         record = record_for(event, **fields)
         apply(state, record)
         if event == "owner" and state["repo"]:
@@ -238,6 +245,8 @@ def build_parser():
                 flag, options["action"] = flag[:-1], "append"
             if flag == "pr":
                 options["type"] = int
+            if field == "parent":
+                options["help"] = "starter ID, or outside:PROVENANCE if started outside this job"
             if field == "result":
                 options["choices"] = RESULTS
             sub.add_argument("--" + flag, **options)
