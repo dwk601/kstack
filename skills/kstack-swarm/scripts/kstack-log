@@ -19,11 +19,16 @@ AT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 RESULTS = ("PASS", "FAIL", "BLOCKED")
 ROLES = ("planner", "plan_critic", "workers", "reviewer", "verifiers")  # as in kstack-models
 TESTER_ROLES = ("reviewer", "verifiers")
+ORIGINS = ("user", "conductor")
+PINS = ("head", "base_ref", "base_sha")
 LOCK_WAIT = 10  # seconds; merge uses its own deadline
 FIELDS = {  # record keys besides event and at; also each command's flags
     "start": "lead repo", "agent": "id parent role task", "decision": "by text",
     "owner": "pr agent", "author": "pr agent", "approve": "by prs",
     "test": "pr head base_ref base_sha testers result evidence",
+    "authorize": "root origin provenance pr head base_ref base_sha reviewer verifiers",
+    "external-test": "by pr head base_ref base_sha testers result evidence",
+    "consume": "root pr",  # written only by kstack-git; no command
 }
 
 
@@ -66,10 +71,12 @@ def apply(state, record):
         require(matches(NAME, record["lead"]), "invalid lead ID")
         require(record["repo"] is None or matches(REPO, record["repo"]), "repo must be OWNER/REPO")
         state.update(lead=record["lead"], repo=record["repo"], agents={record["lead"]: None},
-                     roles={}, owners={}, authors={}, approved=set(), tests={})
+                     roles={}, owners={}, authors={}, approved=set(), tests={},
+                     external={}, reserved=set())  # PR -> unspent round; external IDs
     elif event == "agent":
         require(matches(NAME, record["id"]) and record["id"] not in state["agents"], "invalid or duplicate agent ID")
         require(known(record["parent"]), "parent is not registered")
+        require(record["parent"] not in state["reserved"], "external identities start no agents")
         require(record["role"] in ROLES, "role must be one of " + ", ".join(ROLES))
         require(text(record["task"]), "empty task")
         state["agents"][record["id"]] = record["parent"]
@@ -89,6 +96,40 @@ def apply(state, record):
         require(unique(record["prs"], number), "invalid approval")
         require(not state["approved"].intersection(record["prs"]), "PR already approved")
         state["approved"].update(record["prs"])
+    elif event == "authorize":
+        root, pr, reviewer, verifiers = (record[k] for k in ("root", "pr", "reviewer", "verifiers"))
+        require(state["repo"], "external verification needs a repo-backed job")
+        require(number(pr) and pr in state["owners"], "PR has no owner in this job")
+        require(record["origin"] in ORIGINS and text(record["provenance"]), "unknown origin or empty provenance")
+        require(matches(SHA, record["head"]) and matches(SHA, record["base_sha"]), "full SHA required")
+        require(text(record["base_ref"]), "empty base ref")
+        require(isinstance(verifiers, list) and verifiers, "a verifier is required")
+        ids = [root, reviewer, *verifiers]
+        require(unique(ids, lambda i: matches(NAME, i) and i not in state["agents"]),
+                "external IDs must be valid, distinct and unused")
+        state["agents"].update({i: root for i in ids[1:]})
+        state["agents"][root] = None
+        state["roles"].update({reviewer: "reviewer", **{v: "verifiers" for v in verifiers}})
+        state["reserved"].update(ids)
+        state["tests"].pop(pr, None)
+        state["external"][pr] = dict(root=root, testers=set(ids[1:]), verdict=None,
+                                     **{k: record[k] for k in PINS})
+    elif event == "external-test":
+        pr, testers = record["pr"], record["testers"]
+        round_ = state["external"].get(pr) if number(pr) else None
+        require(round_ and record["by"] == round_["root"], "not the active external root of this PR")
+        require(all(record[k] == round_[k] for k in PINS), "pins differ from the authorization")
+        require(unique(testers, known) and set(testers) == round_["testers"],
+                "testers must be exactly the authorized set")
+        require(record["result"] in RESULTS and text(record["evidence"]), "unknown result or empty evidence")
+        require(round_["verdict"] is None, "authorization already has a verdict")
+        round_["verdict"] = record
+    elif event == "consume":
+        pr = record["pr"]
+        round_ = state["external"].get(pr) if number(pr) else None
+        require(round_ and record["root"] == round_["root"] and round_["verdict"]
+                and round_["verdict"]["result"] == "PASS", "no current external PASS to consume")
+        del state["external"][pr]
     else:
         require(record["pr"] is None or number(record["pr"]), "invalid PR")
         require(matches(SHA, record["head"]) and matches(SHA, record["base_sha"]), "full SHA required")
@@ -96,12 +137,16 @@ def apply(state, record):
         require(unique(record["testers"], known), "testers must be registered and unique")
         require(all(state["roles"].get(t) in TESTER_ROLES for t in record["testers"]),
                 "testers must have role reviewer or verifiers")
+        require(not state["reserved"].intersection(record["testers"]),
+                "external testers report only through external-test")
         require(record["result"] in RESULTS, "unknown result")
         if record["pr"] is not None:
             require(record["pr"] in state["owners"], "PR has no owner in this job")
             state["tests"][record["pr"]] = record
+            state["external"].pop(record["pr"], None)
         elif record["result"] != "PASS":
-            state["tests"] = {pr: t for pr, t in state["tests"].items() if t["head"] != record["head"]}
+            for key in ("tests", "external"):
+                state[key] = {pr: t for pr, t in state[key].items() if t["head"] != record["head"]}
 
 
 def no_duplicates(pairs):
@@ -225,21 +270,37 @@ def append(event, job, **fields):
         write(fd, record)
 
 
+def consume(job, locked_fd, state, root, pr):
+    """Spend an external PASS under the caller's job-log lock, through a second append descriptor."""
+    record = record_for("consume", root=root, pr=pr)
+    apply(state, record)
+    fd = os.open(log_path(job), os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        require(os.path.samestat(os.fstat(fd), os.fstat(locked_fd)), "log replaced while locked")
+        write(fd, record)
+    finally:
+        os.close(fd)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="kstack-log", description=__doc__)
     commands = parser.add_subparsers(dest="cmd", required=True)
     for event, fields in FIELDS.items():
+        if event == "consume":
+            continue
         sub = commands.add_parser(event)
         sub.add_argument("job")
         for field in fields.split():
             options = dict(dest=field, required=field != "repo" and (event, field) != ("test", "pr"))
             flag = field.replace("_", "-")
-            if field in ("prs", "testers"):  # repeated singular flag
+            if field in ("prs", "testers", "verifiers"):  # repeated singular flag
                 flag, options["action"] = flag[:-1], "append"
             if flag == "pr":
                 options["type"] = int
             if field == "result":
                 options["choices"] = RESULTS
+            if field == "origin":
+                options["choices"] = ORIGINS
             sub.add_argument("--" + flag, **options)
     commands.add_parser("show").add_argument("job")
     return parser

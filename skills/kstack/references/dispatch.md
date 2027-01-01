@@ -2,7 +2,7 @@
 
 MODELS = absolute `../../kstack-setup/scripts/kstack-models`. LOG = absolute `../../kstack-swarm/scripts/kstack-log`. Run printed argv in assigned checkout.
 
-Register in the job log (start one if none, `../../kstack-swarm/SKILL.md`) before starting any new agent ID, child agents included (redispatch: swarm's Log rule): `python3 "$LOG" agent JOB --id ID --parent <starter-ID> --role ROLE --task TEXT` (ROLE: a model role).
+Register in the job log (start one if none, `../../kstack-swarm/SKILL.md`) before starting any new agent ID, child agents included (redispatch: swarm's Log rule): `python3 "$LOG" agent JOB --id ID --parent <starter-ID> --role ROLE --task TEXT` (ROLE: a model role). Exception: external testers are registered by `authorize` (swarm's External verification), never by `agent`.
 
 Brief: role + job, own ID, lead ID, “read <absolute kstack/SKILL.md> first”, goal, why, acceptance, remaining fail/fix rounds and deadline. Stdout: workers/owners `task | SHA | files | checks + results | assumptions | problems`, others skill format.
 
