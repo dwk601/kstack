@@ -121,6 +121,8 @@ def apply(state, record):
         require(all(record[k] == round_[k] for k in PINS), "pins differ from the authorization")
         require(unique(testers, known) and set(testers) == round_["testers"],
                 "testers must be exactly the authorized set")
+        require(not state["authors"][pr].intersection([round_["root"], *testers]),
+                "root or tester is already an author of this PR")
         require(record["result"] in RESULTS and text(record["evidence"]), "unknown result or empty evidence")
         require(round_["verdict"] is None, "authorization already has a verdict")
         round_["verdict"] = record

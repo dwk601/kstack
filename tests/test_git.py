@@ -236,6 +236,10 @@ class Sandbox(unittest.TestCase):
             self.external_pass(root)
             self.author(late)
             self.refused("independent")
+        for root, early in (("i", "i"), ("j", "j-r")):  # authored before the verdict
+            self.log(*self.authorize_args(root))
+            self.author(early)
+            self.rejected("already an author", *self.external_args(root))
         self.verdict()
         self.log(*self.authorize_args("c"))  # voids the ordinary PASS
         self.refused("PASS")
